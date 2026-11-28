@@ -103,11 +103,13 @@ jobs:
               [ -n "$ndk" ] || { echo "::error::no Android NDK on this runner"; exit 1; }
               bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
               sysroot="$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+              api="${{ matrix.linker }}"
+              api="${api%-clang}"
               echo "CC_$triple=$bin/${{ matrix.linker }}"
               echo "CXX_$triple=$bin/${{ matrix.linker }}++"
               echo "AR_$triple=$bin/llvm-ar"
               echo "CARGO_TARGET_${upper}_LINKER=$bin/${{ matrix.linker }}"
-              echo "BINDGEN_EXTRA_CLANG_ARGS_$triple=--sysroot=$sysroot -I$sysroot/usr/include -I$sysroot/usr/include/${{ matrix.ndk_arch }}"
+              echo "BINDGEN_EXTRA_CLANG_ARGS_$triple=--target=${api} --sysroot=$sysroot -I$sysroot/usr/include -I$sysroot/usr/include/${{ matrix.ndk_arch }}"
             fi
             if [ -n "${{ matrix.mingw }}" ]; then
               echo "CC_$triple=${{ matrix.mingw }}-gcc"
