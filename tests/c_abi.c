@@ -1,4 +1,3 @@
-/* A smoke test for the C ABI: open, version, close. Build with `make test-c`. */
 #include <stdio.h>
 #include <string.h>
 #include "legado.h"
@@ -21,7 +20,6 @@ int main(void) {
     }
     printf("expected error: %s\n", legado_last_error(engine));
 
-    /* 导入和净化不碰网络，NULL handle 也能跑。 */
     const char *imported = legado_import(
         NULL,
         "[{\"bookSourceUrl\":\"https://a.test\"},"
@@ -43,7 +41,6 @@ int main(void) {
     }
     printf("replace: %s\n", cleaned);
 
-    /* 分享链接本身也要能认（内嵌 base64，仍然不需要 handle）。 */
     const char *inline_link = legado_import(
         NULL, "legado://import/bookSource?src=eyJib29rU291cmNlVXJsIjoiaHR0cHM6Ly9hLnRlc3QifQ==");
     if (!inline_link || !strstr(inline_link, "\"origin\":\"base64\"")) {
@@ -51,7 +48,6 @@ int main(void) {
         return 1;
     }
 
-    /* 取消: 闲着的时候叫停是空操作, 之后的调用照常。 */
     legado_cancel(engine);
     legado_cancel(NULL);
     const char *after_cancel = legado_replace(

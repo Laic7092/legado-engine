@@ -28,16 +28,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// 「配置错误」标记：算法名 / 模式 / 密钥长度这类**写错了就永远算不出来**的
-/// 问题，在真正处理数据之前就能判定。
-///
-/// 与之相对的是**数据错误**（解密填充不对、GCM 标签不匹配、base64 非法）——
-/// 书源经常故意试解密，失败后落回 `||` 分支（`decrypt(x) || result`），
-/// 因此那类错误必须继续返回空串，绝不能抛异常打断整条规则。
-///
-/// `__sym` 据此区分：配置错误抛给脚本（对应 legado 构造
-/// `SymmetricCrypto` 时的 `NoSuchAlgorithmException` / `InvalidKeyException`），
-/// 数据错误记日志后返回空串。
 #[derive(Debug)]
 pub(crate) struct CryptConfigError(pub String);
 
@@ -49,27 +39,20 @@ impl std::fmt::Display for CryptConfigError {
 
 impl std::error::Error for CryptConfigError {}
 
-/// 构造一个配置错误（`anyhow::bail!` 的等价物，带类型标记）。
-///
-/// 定义在文件前部：`macro_rules!` 按**文本顺序**解析，`__sym` 处的使用点
-/// 必须先看到它。
 macro_rules! bail_config {
     ($($arg:tt)*) => {
         return Err(anyhow::Error::new(CryptConfigError(format!($($arg)*))))
     };
 }
 
-/// 把 `anyhow::Error` 拆出配置错误的消息；`None` 表示是数据错误。
 fn crypt_config_message(err: &anyhow::Error) -> Option<String> {
     err.downcast_ref::<CryptConfigError>().map(|e| e.0.clone())
 }
 
-/// 进程内存 KV: `cache.putMemory` / `java.putCache` / `kv_put` 等, 重启即失。
 static JS_KV: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static JS_KV_ORDER: Lazy<Mutex<VecDeque<String>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
 const JS_KV_CAP: usize = 2048;
 const JS_KV_MAX_VALUE_BYTES: usize = 1024 * 1024;
-/// 持久 KV: `cache.put`、`source/book/chapter.putVariable` 等, 落盘到 `{storage}/js_store.json`。
 static JS_STORE: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(load_js_store()));
 static JS_STORAGE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static JS_DEFAULT_HTTP: OnceLock<HttpClient> = OnceLock::new();
@@ -82,33 +65,24 @@ static JS_HTTP_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(|| {
         .build()
         .expect("JS HTTP runtime")
 });
-/// 编译好的 jsLib: 源码, 以及「有下载失败的条目、到期后重试」的时刻。
 struct CachedJsLib {
     source: String,
     retry_at: Option<Instant>,
 }
 
-/// jsLib 源码缓存, 按 jsLib 文本的 md5 索引。
 static JS_LIB_CACHE: Lazy<Mutex<HashMap<String, CachedJsLib>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 const JS_LIB_RETRY_AFTER: Duration = Duration::from_secs(60);
-// Signature helpers can nest JS and Rust crypto calls beyond QuickJS's 256 KiB
-// default. Keep the limit below the native worker thread's stack allocation.
 const JS_MAX_STACK_SIZE: usize = 1024 * 1024;
 const DEFAULT_JS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-/// blocking client 只能在无 tokio runtime 的线程上构建/使用, 所有访问都走 `run_blocking_http`。
 static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
     Client::builder()
         .cookie_store(true)
         .gzip(true)
         .brotli(true)
         .deflate(true)
-        // 与书源 client（`crawler::http_client`）保持同一套 TLS 策略：
-        // 不校验证书与主机名（legado `HttpHelper.kt` 的 unsafeTrustManager）。
-        // jsLib 常托管在与源站同一批小站上，自签名/过期证书很常见。
         .danger_accept_invalid_certs(true)
         .danger_accept_invalid_hostnames(true)
-        // 与书源 client 用同一个默认总超时，别让脚本里的请求比引擎自己的还慢。
         .timeout(Duration::from_secs(
             crate::crawler::http_client::DEFAULT_TIMEOUT_SECS,
         ))
@@ -125,22 +99,13 @@ static JS_DEVICE_ID: Lazy<String> = Lazy::new(|| {
     generated
 });
 
-/// 书源信息, 供 JS `source.*` 与 JS 网络请求的默认请求头使用。
 #[derive(Clone, Default)]
 struct JsSourceInfo {
     url: String,
     name: String,
-    /// legado BookSource.bookSourceComment / variableComment: 书源常把解密脚本
-    /// 放在注释里, 再在规则中 `eval(String(source.bookSourceComment))` 取用
-    /// (issue #13 的书源正是这种写法)。
     comment: String,
     variable_comment: String,
-    /// legado `BookSource.loginUrl`：**脚本**可读。一类书源把登录脚本只放在这里，
-    /// 并在 `exploreUrl` 里 `eval(String(source.loginUrl)); login();` 复用其中的
-    /// `login()` / `set()` 等函数。JS 里取不到就是 `login is not defined`，
-    /// 发现页整块失效。
     login_url: String,
-    /// legado `BookSource.loginUi`：同上，部分书源的 `exploreUrl` 会读它判断登录态。
     login_ui: String,
     headers: Vec<(String, String)>,
     header_script: Option<String>,
@@ -153,14 +118,10 @@ pub struct LoginEffects {
     pub values: serde_json::Map<String, JsonValue>,
     pub refresh: bool,
     pub reset: bool,
-    /// `source.login()` 被脚本调用: 调用方应重跑 loginUrl 并重取响应。
     pub login: bool,
-    /// `java.refreshExplore()` 被脚本调用: 调用方应刷新发现页分类与列表。
-    /// 与 `refresh`(重登录视图) 是两件事。
     pub explore_refresh: bool,
 }
 
-/// 正文/目录解析时的书籍与章节上下文, 对应 legado JS 里的 `book` / `chapter`。
 #[derive(Clone, Debug, Default)]
 pub struct JsBookContext {
     pub book: JsonValue,
@@ -170,22 +131,16 @@ pub struct JsBookContext {
 thread_local! {
     static ACTIVE_JS_LIB: RefCell<Option<String>> = const { RefCell::new(None) };
     static ACTIVE_SOURCE: RefCell<Option<JsSourceInfo>> = const { RefCell::new(None) };
-    /// 目录/正文解析期间的**书籍 URL** 兜底（legado 里是 `book.bookUrl`，
-    /// 与 `source.getKey()` 的书源地址不是一回事）。
     static ACTIVE_BOOK_URL: RefCell<Option<String>> = const { RefCell::new(None) };
     static ACTIVE_BOOK_CTX: RefCell<Option<JsBookContext>> = const { RefCell::new(None) };
     static JS_LOGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static ACTIVE_HTTP: RefCell<Option<SourceHttpContext>> = const { RefCell::new(None) };
     static ACTIVE_SEARCH: RefCell<Option<(String, i32)>> = const { RefCell::new(None) };
     static LOGIN_EFFECTS: RefCell<LoginEffects> = RefCell::new(LoginEffects::default());
-    /// `java.getStrResponse()`: 最近一次 HTTP 请求的响应信封。
     static LAST_RESPONSE: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// 发现页脚本通过 `java.open` / `java.searchBook` / `java.openBook` 登记的
-    /// 意图（`"kind\u{1}payloadJson"`），由宿主回传前端执行。
     static EXPLORE_INTENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// 取出并清空当前线程登记的发现页意图。
 pub fn take_explore_intents() -> Vec<(String, String)> {
     EXPLORE_INTENTS.with(|cell| {
         std::mem::take(&mut *cell.borrow_mut())
@@ -200,7 +155,6 @@ pub fn take_explore_intents() -> Vec<(String, String)> {
 
 const MAX_JS_LOGS: usize = 200;
 
-/// 设置 JS 持久数据目录(jsLib 磁盘缓存、js_store.json)。启动时调用一次。
 pub fn set_js_storage_dir(dir: impl Into<PathBuf>) {
     let _ = JS_STORAGE_DIR.set(dir.into());
 }
@@ -232,8 +186,6 @@ pub fn take_login_effects() -> LoginEffects {
     LOGIN_EFFECTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
 
-/// 把某个响应设为 `java.getStrResponse()` 的"最近响应"。
-/// loginCheckJs 在执行前用当前响应初始化这个槽位（legado 语义）。
 pub fn set_last_response(raw: &str) {
     LAST_RESPONSE.with(|cell| cell.replace(Some(raw.to_string())));
 }
@@ -288,7 +240,6 @@ pub fn with_js_lib<T>(js_lib: Option<&str>, f: impl FnOnce() -> T) -> T {
     with_thread_local(&ACTIVE_JS_LIB, js_lib.map(|value| value.to_string()), f)
 }
 
-/// 设置当前书源(jsLib + `source` 信息 + 默认请求头)后执行 f。
 pub fn with_source<T>(source: &BookSource, f: impl FnOnce() -> T) -> T {
     let raw_header = source.header.as_deref().unwrap_or_default().trim();
     let header_script = raw_header
@@ -323,28 +274,14 @@ pub fn with_source<T>(source: &BookSource, f: impl FnOnce() -> T) -> T {
     })
 }
 
-/// 在解析目录/正文期间登记当前**书籍 URL**（thread-local 兜底）。
-///
-/// legado 的 `source.getKey()` 返回书源地址；书籍地址走 `book.bookUrl` / `baseUrl`。
-/// 这里登记的值只在 `book.bookUrl` 缺失时用于补齐 `book` 绑定，
-/// 不会再改写 `source.getKey()` 的语义（issue #13 的章节域名拼接由此修正）。
 pub fn with_book_url<T>(book_url: Option<&str>, f: impl FnOnce() -> T) -> T {
     with_thread_local(&ACTIVE_BOOK_URL, book_url.map(|value| value.to_string()), f)
 }
 
-/// 设置 JS `book` / `chapter` / `title` 上下文后执行 f。
 pub fn with_book_context<T>(ctx: Option<JsBookContext>, f: impl FnOnce() -> T) -> T {
     with_thread_local(&ACTIVE_BOOK_CTX, ctx, f)
 }
 
-/// 当前线程 JS 上下文的可跨线程快照。
-///
-/// 目录解析为了并发（对齐手机端 `BookChapterList.mapAsync`）会在多个 OS 线程
-/// 上求值。JS 上下文全是 thread-local，新线程默认什么都拿不到 ——
-/// `source.getKey()` 会变成空串（章节域名拼不出来）、`book.bookUrl` 为空、
-/// 默认请求头与 cookie 全部丢失，结果就是"并发之后目录全错"。
-///
-/// 这里把主线程登记过的那几项打包出来，由工作线程在开始求值前原样重放。
 #[derive(Clone)]
 pub struct JsThreadContext {
     source: Option<JsSourceInfo>,
@@ -356,7 +293,6 @@ pub struct JsThreadContext {
 }
 
 impl JsThreadContext {
-    /// 捕获当前线程的 JS 上下文（在工作线程上重放前调用）。
     pub fn capture() -> Self {
         Self {
             source: ACTIVE_SOURCE.with(|cell| cell.borrow().clone()),
@@ -368,11 +304,6 @@ impl JsThreadContext {
         }
     }
 
-    /// 在工作线程上重放捕获的上下文后执行 f。
-    ///
-    /// 只重放"决定规则语义"的那几项（书源 / jsLib / 书籍 / 请求头）；
-    /// 日志与副作用队列（`JS_LOGS`、`EXPLORE_INTENTS` 等）故意不重放 ——
-    /// 它们属于产生它们的那个线程，跨线程搬运反而会串味。
     pub fn replay<T>(self, f: impl FnOnce() -> T) -> T {
         with_thread_local(&ACTIVE_SOURCE, self.source, || {
             with_thread_local(&ACTIVE_JS_LIB, self.js_lib, || {
@@ -392,7 +323,6 @@ fn active_source() -> JsSourceInfo {
     ACTIVE_SOURCE.with(|cell| cell.borrow().clone().unwrap_or_default())
 }
 
-/// 记录一条 JS 日志(`java.log`、脚本异常等), 同时输出到 tracing。
 pub fn push_js_log(message: impl Into<String>) {
     let message = message.into();
     tracing::info!(target: "reader::js", "{message}");
@@ -404,12 +334,10 @@ pub fn push_js_log(message: impl Into<String>) {
     });
 }
 
-/// 取出并清空当前线程累计的 JS 日志(书源调试用)。
 pub fn take_js_logs() -> Vec<String> {
     JS_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
 }
 
-/// reqwest::blocking 在 tokio 异步线程上构建/发送会 panic, 这里在无 runtime 的线程上执行。
 fn run_blocking_http<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     if tokio::runtime::Handle::try_current().is_err() {
         return f();
@@ -440,8 +368,6 @@ fn store_get(key: &str) -> Option<String> {
         .cloned()
 }
 
-/// Source-script reading preferences for this book. Merge these into a Book's
-/// readConfig when returning metadata or creating a later JavaScript context.
 pub fn book_read_config_override(source_url: &str, book_url: &str) -> Option<JsonValue> {
     if book_url.trim().is_empty() {
         return None;
@@ -506,19 +432,6 @@ pub fn eval_js(script: &str, input: &str, base_url: &str) -> anyhow::Result<Stri
     eval_js_inner(script, Some(input), Some(base_url), None, None, None)
 }
 
-/// 求值 `coverDecodeJs` / `imageDecode` 这类**图片解密**脚本, 取回二进制字节。
-///
-/// 与普通规则求值的差异全在"字节"上:
-///
-/// - 注入: `result` 必须是**字节序列**(数字数组), 不能先转成 UTF-8 文本 ——
-///   AES/CBC/NoPadding 的密文任意字节都可能出现, 一旦按 UTF-8 解码就是有损的,
-///   解密出来必然花屏。legado 注入的是 `ByteArray`(封面是 `InputStream`)。
-/// - 返回: 脚本普遍写 `createSymmetricCrypto(...).decrypt(result)`, 而 legado 的
-///   `decrypt` 返回 `ByteArray`。本端 prelude 里 `decrypt` 默认按文本输出
-///   (`String::from_utf8_lossy`), 这里在求值期间把 `__byteMode` 置 1, 让
-///   `decrypt`/`decryptStr` 改走"原始字节"分支(见 prelude 里 `symmetric`)。
-///
-/// `src` 是图片地址(legado 的同名变量), 同时用作 `base_url`。
 pub fn eval_js_cover_decode(script: &str, src: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
     let out = eval_js_inner_with_source(
         script,
@@ -530,16 +443,11 @@ pub fn eval_js_cover_decode(script: &str, src: &str, raw: &[u8]) -> anyhow::Resu
         None,
         Some(raw),
     )?;
-    // 宿主取回的是 latin1 承载的字节序列(每 char 一个字节), 这里还原成原始字节。
     Ok(latin1_bytes(&out))
 }
 
-/// `eval_js_with_bindings` 中绑定值的标记前缀: 值为 JSON 响应文本,
-/// 注入时用 `Resp()` 包装成 legado `StrResponse` 语义(带 `code()`/`body()`
-/// 等方法的对象), 供 `loginCheckJs` 这类按方法调用响应的脚本使用。
 pub const RESP_BINDING_PREFIX: &str = "@resp:";
 
-/// 构造 `Resp()` 语义的绑定值(JSON 文本 + 标记前缀)。
 pub fn resp_binding(value: &serde_json::Value) -> JsonValue {
     JsonValue::String(format!(
         "{RESP_BINDING_PREFIX}{}",
@@ -547,15 +455,8 @@ pub fn resp_binding(value: &serde_json::Value) -> JsonValue {
     ))
 }
 
-/// 构造 `Elements` 语义的绑定值(JSON 数组 + 标记前缀)。
-///
-/// 用于把 `bookList`/`chapterList` 交回的**元素快照**逐条注入字段规则的
-/// `result`: legado 里 `result` 是 JSoup `Element`, 书源普遍对它调用
-/// `result.select('p.meta')` / `result.html()` / `result.text()`。只注入纯 JSON
-/// 时这些方法不存在, 字段取值全部落空(表现为搜索结果 0 条)。
 pub const ELEMENT_BINDING_PREFIX: &str = "@element:";
 
-/// 构造元素快照绑定值(单个快照 + 标记前缀)。
 pub fn element_binding(value: &serde_json::Value) -> JsonValue {
     JsonValue::String(format!(
         "{ELEMENT_BINDING_PREFIX}{}",
@@ -563,16 +464,8 @@ pub fn element_binding(value: &serde_json::Value) -> JsonValue {
     ))
 }
 
-/// 构造 `Elements`（元素集合）语义的绑定值。
-///
-/// 与 [`element_binding`] 的区别：legado 在**列表规则**的 JS 段里把 `result`
-/// 绑定成整个 `Elements`（可以 `toArray()` / `size()` / 索引），而不是单个元素。
-/// 书源据此做批量过滤：
-///   `list = result.toArray(); for (i in list) { re.test(list[i]) ? html += list[i] : '' }`
-/// 只绑单个元素或纯 JSON 数组时 `toArray()` 不存在，脚本第二行就中断。
 pub const ELEMENTS_BINDING_PREFIX: &str = "@elements:";
 
-/// 构造元素集合绑定值（快照数组 + 标记前缀）。
 pub fn elements_binding(values: &[serde_json::Value]) -> JsonValue {
     JsonValue::String(format!(
         "{ELEMENTS_BINDING_PREFIX}{}",
@@ -600,7 +493,6 @@ pub fn eval_js_search_with_source(
     script: &str,
     key: &str,
     page: i32,
-    // 书源地址：`with_source` 已提供 source 绑定，这里只是它的空值回退。
     source_key: &str,
 ) -> anyhow::Result<String> {
     eval_js_inner_with_source(
@@ -615,14 +507,8 @@ pub fn eval_js_search_with_source(
     )
 }
 
-/// 求值发现页分类里的 `exploreUrl`（`@js:` / `<js>` 规则）。
-///
-/// 与规则的其它 JS 不同，这里必须注入 `infoMap`：聚合类书源的 exploreUrl 会
-/// 读 `getVariable('更多设置')`、`infoMap['发现页来源']` 等来决定要生成哪些
-/// 分类，并顺手 `infoMap[...] = ...` 写回默认值。
 pub fn eval_explore_kinds(
     script: &str,
-    // 发现页没有书籍上下文；此参数为书源地址（source.getKey() 的空值回退）。
     source_key: &str,
     info_map: &HashMap<String, String>,
 ) -> anyhow::Result<String> {
@@ -643,14 +529,8 @@ pub fn eval_explore_kinds(
     )
 }
 
-/// 求值发现页控件的 `action`（按钮点击 / 下拉选择 / 输入框防抖回调）。
-///
-/// 与 [`eval_explore_kinds`] 的区别是同时注入 `java`：`action` 里最常见的就是
-/// `java.refreshExplore()`、`java.open('login','http',null)`、`java.searchBook(...)`。
-/// 这些调用会写进 `LoginEffects`，由调用方（IPC 命令）回传给前端执行。
 pub fn eval_explore_action(
     script: &str,
-    // 发现页没有书籍上下文；此参数为书源地址（source.getKey() 的空值回退）。
     source_key: &str,
     info_map: &HashMap<String, String>,
 ) -> anyhow::Result<String> {
@@ -671,14 +551,6 @@ pub fn eval_explore_action(
     )
 }
 
-/// `viewName` 的 `'字面量'` 形式：整串就是一对单引号包起来的纯文本。
-///
-/// legado 在两处用同一条判定（`SourceLoginDialog.rowUiBuilder` 与
-/// `ExploreAdapter`）：长度落在 3..=19 且首尾都是单引号就取引号内文本，
-/// 否则当 JS 表达式求值。
-///
-/// 只判断首尾引号是不够的：`'选'+'源'` 同样首尾是单引号且长度落在区间内，
-/// 但它其实是一段 JS 表达式。因此额外要求**内部不再出现引号**。
 pub fn literal_view_name(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let len = raw.chars().count();
@@ -693,18 +565,8 @@ pub fn literal_view_name(raw: &str) -> Option<String> {
     (!inner.is_empty()).then(|| inner.to_string())
 }
 
-/// 解析发现页控件的显示名（legado `ExploreKind.viewName`）。
-///
-/// legado `ExploreAdapter` 的规则：
-/// - 缺省 → 用 `title`；
-/// - 形如 `'字面量'`（长度 3..=19 且首尾都是单引号）→ 取引号内的字面量；
-/// - 其余 → 当作 JS 求值（`evalUiJs`），失败或为空则回退 `title`。
-///
-/// 必须放在后端：某聚合源的筛选控件把 `viewName` 写成 `"'请选择类型'"`，
-/// 而部分书源会写成一段读 `source.getVariable()` 的脚本 —— 两者都需要沙箱。
 pub fn eval_explore_view_name(
     view_name: &str,
-    // 发现页没有书籍上下文；此参数为书源地址（source.getKey() 的空值回退）。
     source_key: &str,
     info_map: &HashMap<String, String>,
 ) -> Option<String> {
@@ -742,12 +604,6 @@ pub fn eval_explore_view_name(
     }
 }
 
-/// 把发现页的 `infoMap` 编码成 JS 可用的绑定值。
-///
-/// 书源里两种访问方式都出现过：`infoMap['源站']`（下标）与
-/// `infoMap.get && infoMap.get('源站')`（Map 风格）。因此这里序列化成
-/// **JSON 对象**再在 prelude 里补 `get/put/containsKey` 等方法 —— 对象本来就
-/// 支持下标访问，补上方法后两种写法都能工作。
 fn info_map_binding(info_map: &HashMap<String, String>) -> String {
     serde_json::to_string(&json!({ "__infoMap": info_map })).unwrap_or_else(|_| "{}".to_string())
 }
@@ -757,7 +613,6 @@ pub fn eval_js_url(
     result: &str,
     key: &str,
     page: i32,
-    // 书源地址（source.getKey() 的空值回退）。
     source_key: &str,
     base_url: &str,
 ) -> anyhow::Result<String> {
@@ -784,9 +639,6 @@ fn eval_js_inner(
     eval_js_inner_with_source(script, input, base_url, key, page, None, bindings, None)
 }
 
-/// legado 兼容层: 在原生 `__xxx` 原语之上组装 `java` / `source` / `book` / `chapter` / `cache`
-/// 以及 Rhino 风格的 `java.util.HashMap` / `java.lang.String` 等。
-/// 原生函数参数个数与类型必须精确匹配, 所以这里统一做字符串强转和可变参数适配。
 const JS_PRELUDE: &str = r#"(function (g) {
   // JS 字符串是 UTF-16, 允许孤立代理项(lone surrogate); Rust 的 String 必须是
   // 合法 UTF-8, 一处落单代理项就会让整次宿主调用失败:
@@ -2727,40 +2579,19 @@ const JS_PRELUDE: &str = r#"(function (g) {
 })(globalThis);
 "#;
 
-/// 可复用的 QuickJS 上下文: 同一个 jsLib 只 parse/eval 一次。
-///
-/// 每次调用仍会重新注册宿主原语与 prelude(它们捕获了本次的 input/base_url 等),
-/// 但会跳过几百 KB 的 jsLib 解析 —— 实测这是单次 eval 里最贵的部分。
-/// legado 的 jsLib 同样只加载一次(`SharedJsScope`), 语义一致。
 struct CachedJsContext {
-    /// jsLib 源码的 md5, 用于判断是否需要重建上下文。
     lib_key: String,
     context: Context,
 }
 
 thread_local! {
     static JS_CONTEXT: RefCell<Option<CachedJsContext>> = const { RefCell::new(None) };
-    /// 当前线程的 eval 嵌套深度。rquickjs 的 `Context::with` 不可重入,
-    /// 所以嵌套 eval(例如 `js:` 规则里再调 `java.getString`)必须换用独立上下文。
     static JS_EVAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// 当前脚本的截止时刻。rquickjs 的 interrupt handler 在 JS 执行期间被
-    /// 周期调用, 只能读全局状态, 所以截止时刻放线程局部。
     static JS_SCRIPT_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// 一个脚本最多跑多久。
-///
-/// 这不是性能限制, 是**兜住死循环**用的: 书源脚本里 `while (true)`、递归爬取、
-/// 忘记 break 的循环都真实存在过, 没有上限就意味着宿主线程永远回不来。
-/// 用到 120 秒的脚本基本可以判定写坏了 —— 正常的搜索/正文脚本 1 秒内结束,
-/// 带两三次 `java.ajax` 的登录流程也就几十秒。取消(`legado_cancel`)响应得更快,
-/// 它走同一条中断路径。
 const JS_SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// 给 JS 引擎装上中断条件: 调用被取消, 或者脚本跑超了 [`JS_SCRIPT_TIMEOUT`]。
-///
-/// rquickjs 在 JS 执行期间轮询这个回调, 返回 `true` 即中止脚本 —— 返回时线程
-/// 已经停下, 不会留下一个还在跑的后台线程。
 fn install_interrupt_handler(runtime: &Runtime) {
     runtime.set_interrupt_handler(Some(Box::new(|| {
         crate::cancel::requested() || script_deadline_passed()
@@ -2771,12 +2602,7 @@ fn script_deadline_passed() -> bool {
     JS_SCRIPT_DEADLINE.with(|deadline| deadline.get().is_some_and(|at| Instant::now() >= at))
 }
 
-/// 进入脚本时登记截止时刻, 退出时清掉。
-///
-/// 嵌套 eval 保留最外层的截止时刻: 内层脚本不该因为自己"重新开始计时"
-/// 而把整条规则链的预算翻倍。
 struct ScriptDeadline {
-    /// 只有最外层那次 eval 负责在退出时清掉截止时刻。
     owned: bool,
 }
 
@@ -2794,7 +2620,6 @@ impl ScriptDeadline {
     }
 }
 
-/// 中断原因: 取消优先于超时(两者都成立时按取消报, 宿主才认得出是自己叫停的)。
 fn stop_reason() -> Option<anyhow::Error> {
     if crate::cancel::requested() {
         return Some(crate::cancel::error());
@@ -2816,10 +2641,8 @@ impl Drop for ScriptDeadline {
     }
 }
 
-/// 退出时把嵌套深度减回去。
 struct EvalDepthGuard;
 
-/// 测试用: 读取当前线程缓存上下文的复用键。
 #[cfg(test)]
 fn cached_js_lib_key() -> Option<String> {
     JS_CONTEXT.with(|cell| cell.borrow().as_ref().map(|entry| entry.lib_key.clone()))
@@ -2830,10 +2653,6 @@ impl Drop for EvalDepthGuard {
     }
 }
 
-/// 在当前线程取(或建立)可复用上下文, 并在其中执行 f。
-///
-/// `Context` 是引用计数句柄(Clone 廉价), 取出后立即释放 RefCell 借用,
-/// 避免闭包内部再次进入时重复借用而 panic。
 fn with_reusable_context<T>(
     lib_key: &str,
     _shared_js: &str,
@@ -2843,8 +2662,6 @@ fn with_reusable_context<T>(
     JS_EVAL_DEPTH.with(|depth| depth.set(depth.get() + 1));
     let _guard = EvalDepthGuard;
 
-    // 嵌套调用无法借用外层正在使用的 Context, 退化为一次性上下文(仍需加载 jsLib,
-    // 否则嵌套脚本里的 jsLib 函数不可用)。
     if nested {
         let runtime = Runtime::new()?;
         runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
@@ -2890,9 +2707,6 @@ fn with_reusable_context<T>(
     }
 }
 
-// 参数多是有意的: 这是脚本执行的内核, 每个参数对应一种注入方式
-// (source 绑定 / 页面 key / 分页 / 额外绑定 / 二进制输入)。拆成 builder 结构体
-// 只会把同一个调用点写得更长, 而调用点有 7 个。
 #[allow(clippy::too_many_arguments)]
 fn eval_js_inner_with_source(
     script: &str,
@@ -2900,14 +2714,8 @@ fn eval_js_inner_with_source(
     base_url: Option<&str>,
     key: Option<&str>,
     page: Option<i32>,
-    // 书源地址：正常情况下由 `with_source` 提供的 source 绑定给出；
-    // 未设置 source 绑定（如直接 eval）时用它保证 source.getKey() 仍有值。
-    // 书籍地址不在这个参数里 —— 它是 thread-local（`with_book_url`），
-    // 只用来兜底补齐 JS 的 `book.bookUrl`。
     source_key: Option<&str>,
     bindings: Option<&HashMap<String, JsonValue>>,
-    // 图片解密：`Some(bytes)` 时 `result` 注入为**字节序列**，且 prelude 的
-    // `decrypt` 走原始字节分支（见 `eval_js_cover_decode`）。
     binary_input: Option<&[u8]>,
 ) -> anyhow::Result<String> {
     let shared_js = active_js_lib_script();
@@ -2920,24 +2728,18 @@ fn eval_js_inner_with_source(
     let mut book_ctx = ACTIVE_BOOK_CTX
         .with(|cell| cell.borrow().clone())
         .unwrap_or_default();
-    // legado 的目录/正文规则可能直接读 `book.bookUrl`。部分调用路径（如纯 JS 规则）
-    // 只通过 thread-local 登记了书籍 URL，这里在 book 上下文缺 bookUrl 时补齐。
     let has_book_url = book_ctx
         .book
         .get("bookUrl")
         .and_then(|value| value.as_str())
         .is_some_and(|value| !value.trim().is_empty());
     if !has_book_url {
-        // 只取解析期登记的书籍 URL；绝不回退成书源地址，否则 `book.bookUrl`
-        // 会被污染成 `https://source.example` 这种书源地址。
         let fallback = ACTIVE_BOOK_URL.with(|cell| cell.borrow().clone());
         if let Some(value) = fallback.filter(|value| !value.trim().is_empty()) {
             book_ctx.book["bookUrl"] = json!(value);
         }
     }
 
-    // 复用键必须带上书源: 不同书源(尤其都没有 jsLib 时)不能共用同一个上下文,
-    // 否则规则脚本声明的全局变量会互相可见。同一书源的连续章节仍能命中复用。
     let identity = source_info
         .http
         .as_ref()
@@ -2950,26 +2752,8 @@ fn eval_js_inner_with_source(
         let base_url_value = base_url.unwrap_or("");
 
         globals.set("input", input_value)?;
-        // 图片解密：`result` 必须是字节序列，而不是 UTF-8 文本。
-        //
-        // 传成字符串会让 `decrypt(result)` 走 `auto` 分支 —— 既可能被误判成
-        // hex/base64，也已经把 ≥0x80 的字节改写过一次。这里按预扫描好的
-        // JSON 数组字面量注入，再包一层"数组 + 流"的双面对象：
-        //
-        // - 数组语义：legado 的 `ByteArray` 就是按数组用的（`.length`/索引/
-        //   `.slice()`/传给 `createSymmetricCrypto`），所以 `decrypt(result)` 直接可用。
-        // - 流语义：legado 文档里另一种写法把封面 `result` 当 `InputStream`
-        //   （`while ((byte = data.read()) != -1)`），见 `java.io.ByteArrayInputStream`。
         match binary_input {
             Some(bytes) => {
-                // 注意：prelude 在下面才执行，这里不能调用它定义的辅助函数。
-                //
-                // 封面解密的 `result` 要同时满足两种书源写法：
-                // - `createSymmetricCrypto(...).decrypt(result)`：按数组/字节序列用；
-                // - `while ((byte = data.read()) != -1)`：按 InputStream 用。
-                // 因此先建普通数组，再把 read/available/close 作为**不可枚举**
-                // 方法挂上去（下标与 `.length` 语义不受影响，`__isByteSequence`
-                // 也仍认它是字节序列）。
                 let literal = bytes_to_json_array(bytes);
                 let value = eval_script(
                     ctx.clone(),
@@ -2993,8 +2777,6 @@ fn eval_js_inner_with_source(
             }
             None => globals.set("result", input_value)?,
         }
-        // `__byteMode`: prelude 的 `decrypt` 见到它就返回原始字节（latin1 承载），
-        // 与 legado 的 `SymmetricCrypto.decrypt -> ByteArray` 对齐。
         globals.set("__byteMode", binary_input.is_some())?;
         globals.set("src", input_value)?;
         globals.set("base_url", base_url_value)?;
@@ -3003,15 +2785,11 @@ fn eval_js_inner_with_source(
         globals.set("key", key.or_else(|| search.as_ref().map(|(key, _)| key.as_str())).unwrap_or(""))?;
         globals.set("page", page.or_else(|| search.as_ref().map(|(_, page)| *page)).unwrap_or(1))?;
 
-        // Default url variable for Legado compatibility
         globals.set("url", base_url_value)?;
 
         let source_obj = Object::new(ctx.clone())?;
         source_obj.set("key", source_url.clone())?;
         source_obj.set("bookSourceUrl", source_url.clone())?;
-        // legado: BookSource.getKey() 返回的是 **bookSourceUrl**（书源地址），不是书籍地址。
-        // 书源常见写法 `{{source.getKey().replace('//s','//chapter')}}` 正是靠它拼章节域名；
-        // 书籍地址在 legado 里走 `book.bookUrl` / `baseUrl` 绑定，不能用 getKey 代替。
         source_obj.set("getKey", Func::new(move || source_url.clone()))?;
         globals.set("source", source_obj)?;
 
@@ -3068,23 +2846,16 @@ fn eval_js_inner_with_source(
         }))?;
         globals.set("__sleep", Func::new(|ms: f64| { if ms.is_finite() && ms > 0.0 { std::thread::sleep(Duration::from_millis(ms.min(60_000.0) as u64)); } }))?;
 
-        // 原生原语, 由 JS_PRELUDE 组装成 legado API
         let default_headers = source_info.headers.clone();
         globals.set(
             "__http",
             Func::new(
                 move |method: String, url: String, body: String, headers: String, follow: Opt<bool>| -> String {
-                    // 第五个参数是 legado 的 `followRedirects` 语义: `java.get/head/post`
-                    // 传 false(对应 `Jsoup.connect(...).followRedirects(false)`),
-                    // 缺省按 true 与原行为一致(`java.ajax`/`java.connect` 等)。
                     let follow = follow.0.unwrap_or(true);
                     js_http_with_redirect(&method, &url, &body, &headers, &default_headers, follow).to_string()
                 },
             ),
         )?;
-        // 字节级 HTTP: `java.net.URL(...).openConnection()` 形态的脚本要发送原始
-        // 请求体(如 gzip 压缩的注册包)并拿回未解码的响应字节。请求/响应 body 都用
-        // latin1 字符串承载, 每个 char 就是一个字节。
         let default_headers = source_info.headers.clone();
         globals.set(
             "__http_bytes",
@@ -3109,8 +2880,6 @@ fn eval_js_inner_with_source(
             }),
         )?;        globals.set(
             "__sym",
-            // 参数打成 JSON 传：`Func::new` 的元组上限是 7 个参数，而这里            // 需要 7 个业务参数 **加** `ctx`（抛异常必需），超上限后
-            // `IntoJsFunc` 不成立。打包后签名只剩 `(ctx, json)`。
             Func::new(|ctx: rquickjs::Ctx<'_>, args: String| -> rquickjs::Result<String> {
                 let parsed: JsonValue = match serde_json::from_str(&args) {
                     Ok(value) => value,
@@ -3134,20 +2903,14 @@ fn eval_js_inner_with_source(
                 let iv = field("iv");
                 let data = field("d");
                 let format = field("fmt");
-                // 位标记见 JS 侧 `symmetric()`: 1=key、2=iv、4=载荷是字节序列。
                 let flags = parsed.get("flags").and_then(|v| v.as_i64()).unwrap_or(0);
                 match symmetric_codec_with_flags(&op, &transformation, &key, &iv, &data, &format, flags) {
                     Ok(value) => Ok(value),
                     Err(e) => match crypt_config_message(&e) {
-                        // 算法名/模式/密钥长度写错：对应 legado 构造
-                        // `SymmetricCrypto` 时抛的 `NoSuchAlgorithmException` /
-                        // `InvalidKeyException`。抛给脚本，调试面板能直接指认。
                         Some(message) => {
                             push_js_log(format!("[crypto] {transformation}: {message}"));
                             Err(rquickjs::Exception::throw_message(&ctx, &message))
                         }
-                        // 数据错误（填充/标签/base64）：书源常故意试错再走 `||`
-                        // 兜底，必须继续返回空串，不能打断整条规则。
                         None => {
                             push_js_log(format!("[crypto] {transformation}: {e}"));
                             Ok(String::new())
@@ -3162,14 +2925,11 @@ fn eval_js_inner_with_source(
                 push_js_log(format!("[{kind}] {message}"));
             }),
         )?;
-        // Keep all four showBrowser arguments; startBrowser also supplies a title.
         globals.set(
             "__show_browser",
             Func::new(|url: String, html: String, preload_js: String, options: String, title: String| {
                 let html = (!html.is_empty()).then_some(html);
                 let preload_js = (!preload_js.is_empty()).then_some(preload_js);
-                // 带上发起这次打开的书源地址：前端要转给
-                // `open_external_window`，窗口据此决定 UA / 尺寸 / Cookie 注入。
                 let book_source_url = Some(active_source().url).filter(|u| !u.trim().is_empty());
                 crate::service::book_service::set_show_browser_request(
                     crate::service::book_service::ShowBrowserRequest {
@@ -3200,10 +2960,6 @@ fn eval_js_inner_with_source(
                 Err(error) => json!({"ok":false,"error":error}),
             }.to_string()
         }))?;
-        // `java.startBrowserAwait(url, title)` 的**独立窗口**变体：打开窗口并
-        // **阻塞等待它关闭**（legado `SourceVerificationHelp.getVerificationResult`
-        // 的语义）。书源的典型用法是「打开登录页 → 等用户登录 → 关窗 → 抓 Cookie」，
-        // 日志/上传都必须发生在关窗之后。
         globals.set("__await_external_window", Func::new(|url: String, title: String| {
             let book_source_url = Some(active_source().url).filter(|u| !u.trim().is_empty());
             let request = crate::service::book_service::ShowBrowserRequest {
@@ -3211,7 +2967,6 @@ fn eval_js_inner_with_source(
                 html: None, preload_js: None, options: None,
                 await_result: true, panel_id: None, external_window: true,
                 book_source_url,
-                // 由 `await_external_window` 内部生成并填回，前端据此在关窗时唤醒。
                 await_panel_id: None,
             };
             match crate::service::source_browser::await_external_window(request) {
@@ -3220,10 +2975,6 @@ fn eval_js_inner_with_source(
             }
         }))?;
         globals.set("__open_external_window", Func::new(|url: String, title: String| {
-            // 书源地址**必须**带上：前端把它转给 `open_external_window`，
-            // 窗口据此套用书源的 UA、按移动/桌面选尺寸、注入已有 Cookie。
-            // 缺了它就退化成「WebView2 默认桌面 UA + 900px 窗口」，移动端 H5
-            // 登录页（书源 8054 的 `fanqienovel.com`）会显示不全且滑不动。
             let book_source_url = Some(active_source().url).filter(|u| !u.trim().is_empty());
             let request = crate::service::book_service::ShowBrowserRequest {
                 url, title: (!title.is_empty()).then_some(title),
@@ -3235,21 +2986,11 @@ fn eval_js_inner_with_source(
             match crate::service::source_browser::request_external_window(request.clone()) {
                 Ok(()) => json!({"ok":true}).to_string(),
                 Err(_) => {
-                    // 没有登录上下文时（如阅读页里的段评 / 本章说 / 内嵌设置页）
-                    // 退到「面板请求」槽位，由调用方（`eval_source_click` 等）取走，
-                    // 前端看到 `externalWindow` 就直接开窗口 —— 效果一样，
-                    // 只是这批场景没有 `BROWSER_CONTEXT`。
                     crate::service::book_service::set_show_browser_request(request);
                     json!({"ok":true}).to_string()
                 }
             }
         }))?;
-        // 规则解析原语: 供 `java.getString` / `getStringList` / `getElement(s)` 使用
-        // (legado `AnalyzeRule` 是 `bindings["java"]`, 这些方法用规则解析当前页面内容)
-        //
-        // 内容必须**可变**: `java.setContent(x)` 会替换后续 `java.getString(rule)`
-        // 的解析对象（legado `AnalyzeRule.setContent`），源常用它把上一步取到的
-        // 片段交给下一步规则解析。
         let rule_input = Rc::new(RefCell::new(input_value.to_string()));
         let rule_base_url = base_url_value.to_string();
         {
@@ -3258,7 +2999,6 @@ fn eval_js_inner_with_source(
             globals.set(
                 "__rule_get",
                 Func::new(move |rule: String, override_input: String, mode: String| -> String {
-                    // override_input 为空时用当前内容(元素内部查询会显式传入片段)
                     let content = if override_input.is_empty() {
                         rule_input.borrow().clone()
                     } else {
@@ -3282,23 +3022,6 @@ fn eval_js_inner_with_source(
                             .to_string()
                         }
                         _ => {
-                            // legado 语义按模式区分：
-                            // - `Mode.Json`(`AnalyzeByJSonPath.getString`)：值是 List 时
-                            //   `joinToString("\n")`，多值**换行拼接**。
-                            // - `Mode.Regex`(`AnalyzeByRegex.getElement`)：只用**第一个**匹配。
-                            // - `Mode.Default`(`AnalyzeByJSoup.getString`)：多值换行拼接。
-                            //
-                            // 用 `list=false` 取单值：这条路径要能处理 `||` / `&&` 组合
-                            //（`extract_content` 按段独立判模式），多值展开由 `getStringList`
-                            // 承担。该源 bookUrl 脚本写的是 `java.getString("@href||$.url")`，
-                            // `@href` 在 JSON 项上为空、要回落到 `$.url`；用 list 模式会绕过
-                            // 组合分流，整条被当成一个 JSONPath 求值 → 空 → 书链只剩
-                            // `.../column//`（ID 段缺失）。
-                            //
-                            // featured 分支依赖多值拼接：
-                            // `String(java.getString("$..todayWorksIds[*]")).split("\n")`
-                            // 期望拿到**全部** id。（JSONPath 通配命中多项时
-                            // `extract_content` 已返回换行拼接的字符串。）
                             let rule_trimmed = rule.trim();
                             let regex_mode = rule_trimmed.starts_with("@regex:")
                                 || rule_trimmed.starts_with("@Regex:")
@@ -3358,8 +3081,6 @@ fn eval_js_inner_with_source(
             "__store_get",
             Func::new(|key: String| -> Option<String> { store_get(&key) }),
         )?;
-        // `java.strToBytes` / `java.bytesToStr` 的字符集转换: 输入输出都是字节
-        // 序列, 只有宿主能按指定 charset 正确编解码(GBK 等无法用 JS 内置 API 处理)。
         globals.set(
             "__str_to_bytes",
             Func::new(|text: String, charset: String| -> String {
@@ -3404,7 +3125,6 @@ fn eval_js_inner_with_source(
             "name": source_info.name,
             "comment": source_info.comment,
             "variableComment": source_info.variable_comment,
-            // 登录脚本与登录界面: 书源会在 exploreUrl 里 eval(String(source.loginUrl)); login(); 复用其中的函数。
             "loginUrl": source_info.login_url,
             "loginUi": source_info.login_ui,
         })
@@ -3434,30 +3154,23 @@ fn eval_js_inner_with_source(
         )?;
         java_obj.set("getAndroidId", Func::new(|| -> String { JS_DEVICE_ID.clone() }))?;
         java_obj.set("getWebViewUA", Func::new(|| -> String { DEFAULT_JS_USER_AGENT.to_string() }))?;
-        // deviceID is an iOS capability probe in shared book sources. Exposing
-        // it here would select iOS-only paragraph-comment markup on desktop.
-        // Legado 书源常用 `java.getContent()` 取当前页面内容(等同全局 `input`)
         let content_input = input_value.to_string();
         java_obj.set(
             "getContent",
             Func::new(move || -> String { content_input.clone() }),
         )?;
-        // Legado 书源常用 `result` 变量, 此处返回当前页面内容(与全局 result 一致)
         let result_input = input_value.to_string();
         java_obj.set(
             "getResult",
             Func::new(move || -> String { result_input.clone() }),
         )?;
-        // Legado 书源用 `java.ensureGlobalVariable(key, value)` 预置全局变量
         java_obj.set(
             "ensureGlobalVariable",
             Func::new(|key: String, value: String| -> bool {
-                // 通过 kv 存储模拟全局变量持久化, 供后续 JS 读取
                 memory_put(format!("__global_{key}"), value);
                 true
             }),
         )?;
-        // cache 别名: legado 用 java.getCache / java.putCache
         java_obj.set(
             "getCache",
             Func::new(|key: String| -> Option<String> { memory_get(&key) }),
@@ -3469,7 +3182,6 @@ fn eval_js_inner_with_source(
                 true
             }),
         )?;
-        // legado 常用随机数/字符串工具
         java_obj.set(
             "random",
             Func::new(|| -> f64 { rand_like() }),
@@ -3509,14 +3221,6 @@ fn eval_js_inner_with_source(
                     .unwrap_or_default()
             }),
         )?;
-        // `java.encodeURI(text[, charset])`：legado 的重载是
-        // `URLEncoder.encode(str)` 与 `URLEncoder.encode(str, enc)`。
-        //
-        // **第二参数必须参与编码**：一类书源的搜索规则写
-        // `java.encodeURI(key,'gbk')` + 表单 `charset=gbk`，字符集被忽略时关键词
-        // 按 UTF-8 编码、站点按 GBK 解码 → 乱码 → 搜索恒 0 条（发现页走 GET，
-        // 不经过这里，所以看着正常）。语义细节见
-        // `crawler::url_analyzer::java_url_encoder` 的说明。
         java_obj.set(
             "encodeURI",
             Func::new(|input: String, charset: Option<String>| -> String {
@@ -3576,16 +3280,6 @@ fn eval_js_inner_with_source(
                     .unwrap_or_default()
             }),
         )?;
-        // `java.hexDecodeToByteArray` / `java.base64DecodeToByteArray`：返回**字节数组**。
-        //
-        // legado 里这两个方法返回 Rhino 的 `ByteArray`，脚本按数组使用
-        //（`.length`、`.slice(start, end)`、按索引取值）。该源正文规则正是靠它们做
-        // AES 解密：`base64DecodeToByteArray(密文)` → 切出 IV → `hexDecodeToByteArray`
-        // 转 key 字节 → 交给 `createSymmetricCrypto`。
-        //
-        // 宿主以 JSON 数组文本返回（见 `bytes_to_json_array` 对生命周期约束的说明），
-        // JS 侧 `JSON.parse` 还原成普通数组 —— 它同样满足 `.length` / `.slice()` /
-        // 索引三种用法，且能被 `symmetric()` 识别为字节序列（见其 flags 位）。
         java_obj.set(
             "hexDecodeToByteArray",
             Func::new(|input: String| -> String {
@@ -3653,23 +3347,11 @@ fn eval_js_inner_with_source(
         globals.set("nextChapterUrl", "")?;
         globals.set("rssArticle", Object::new(ctx.clone())?)?;
 
-        // prelude 与 java_compat 的**执行**每次求值都不能少:
-        // 它们把本次新建的 `java`/`source`/`cookie` 等对象包装成 legado 接口
-        // (`java.aesBase64DecodeToString` 等), 而这些对象每次求值都会重建
-        // (捕获了本次的 input/base_url)。若只在 initialize 时执行一次,
-        // 后续求值就会拿到 undefined 的函数 —— 实测表现为 `not a function`。
-        //
-        // 但两者合计约 94KB, 每次重新**解析**才是目录解析的主要开销:
-        // 实测某书源 1826 章的目录(每章跑一次 AES 解密)耗时 60 秒、单章
-        // 33ms —— 阅读页表现为"打开书一直转圈、CPU 飙高、ESC 失灵"。
-        // 因此首次把整段包成函数对象存进全局, 后续只调用这个函数:
-        // 函数体只解析一次, 执行仍是每次一次(语义完全不变), 60s → 9s。
         if initialize {
             let wrapped = format!("globalThis.__runPrelude = function(){{{JS_PRELUDE}}};");
             eval_script(ctx.clone(), &wrapped)?;
         }
         eval_script(ctx.clone(), "globalThis.__runPrelude();")?;
-        // java_compat.js 同理(33KB): 也是每次都要执行、但只需解析一次。
         if initialize {
             let wrapped = format!(
                 "globalThis.__runCompat = function(){{{}}};",
@@ -3684,12 +3366,8 @@ fn eval_js_inner_with_source(
                 return Err(err);
             }
         }
-        // 调用方显式绑定放在 jsLib 之后, 避免被 jsLib 顶层同名变量覆盖
         if let Some(bindings) = bindings {
             for (key, value) in bindings {
-                // `@resp:` 前缀: legado 的 `result` 是 StrResponse 对象,
-                // 脚本里按方法调用 (`result.code()`/`body()`)。这里用 Resp()
-                // 包装, 保持方法语义而不是纯 JSON 数据。
                 if let Some(raw) = value.as_str().filter(|raw| raw.starts_with(RESP_BINDING_PREFIX)) {
                     let literal = serde_json::to_string(raw.trim_start_matches(RESP_BINDING_PREFIX))
                         .unwrap_or_else(|_| "\"\"".to_string());
@@ -3697,15 +3375,10 @@ fn eval_js_inner_with_source(
                     globals.set(key.as_str(), js_value)?;
                     continue;
                 }
-                // `@elements:` 前缀: 值是**元素快照数组**, 按 JSoup `Elements`
-                // 语义包装 —— 列表规则的 JS 段里 `result` 就是这个类型
-                // (`result.toArray()` / `result.size()` / `result[i]`)。
                 if let Some(raw) = value
                     .as_str()
                     .filter(|raw| raw.starts_with(ELEMENTS_BINDING_PREFIX))
                 {
-                    // 前缀里承载的是一段 **JSON 文本**（数组）：先解成数组对象，
-                    // 再交给 `__wrapElements` 逐项包装成 JSoup 元素。
                     let literal =
                         serde_json::to_string(raw.trim_start_matches(ELEMENTS_BINDING_PREFIX))
                             .unwrap_or_else(|_| "\"[]\"".to_string());
@@ -3716,8 +3389,6 @@ fn eval_js_inner_with_source(
                     globals.set(key.as_str(), js_value)?;
                     continue;
                 }
-                // `@element:` 前缀: 值是**元素快照**, 必须按 JSoup Element 语义
-                // 包装, 书源才能对它调用 select()/html()/text()/attr()。
                 if let Some(raw) = value
                     .as_str()
                     .filter(|raw| raw.starts_with(ELEMENT_BINDING_PREFIX))
@@ -3726,9 +3397,6 @@ fn eval_js_inner_with_source(
                         raw.trim_start_matches(ELEMENT_BINDING_PREFIX),
                     )
                     .unwrap_or_else(|_| "\"{}\"".to_string());
-                    // 前缀里承载的是一段 **JSON 文本**, 必须先 parse 成对象再包装:
-                    // 直接传字符串会让 `wrapElement` 走 JSON 节点分支, innerHtml
-                    // 读不到, `select()` 恒为空。
                     let js_value =
                         eval_script(ctx.clone(), &format!("__wrapElement(JSON.parse({literal}))"))?;
                     globals.set(key.as_str(), js_value)?;
@@ -3737,13 +3405,6 @@ fn eval_js_inner_with_source(
                 let js_value = ctx.json_parse(value.to_string())?;
                 globals.set(key.as_str(), js_value)?;
             }
-            // infoMap 走 `{"__infoMap": {...}}` 信封传入(见 info_map_binding),
-            // 这里解包成对象并补上 Map 风格方法: 书源里
-            // `infoMap['x']` 与 `infoMap.get('x')` 两种写法都有。
-            //
-            // 方法必须定义成**不可枚举**属性: 否则 `Object.keys(infoMap)` /
-            // `size()` 会把 get/put 这些函数也数成数据项, 书源若遍历 infoMap
-            // 就会拿到一堆函数值。
             if let Some(raw) = bindings.get("infoMap").and_then(JsonValue::as_str) {
                 let unpacked = eval_script(
                     ctx.clone(),
@@ -3769,25 +3430,8 @@ fn eval_js_inner_with_source(
             }
         }
 
-        // Block scope lets consecutive rules redeclare let/const, while var
-        // bindings such as `var result = result || {}` retain the host value.
-        //
-        // `__inputSnapshot` 用来判断脚本有没有改写 `result`（见下）。
         eval_script(ctx.clone(), "globalThis.__inputSnapshot = result; undefined")?;
         let v = eval_script(ctx.clone(), &format!("{{\n{script}\n}}"))?;
-        // Rhino（legado 手机端）的脚本求值返回**最后一条有值的语句**的结果，
-        // 而不是 ECMAScript 的「完成值」。差别只在「末尾是空完成语句」时暴露：
-        //
-        //   var raw = texts.join('\n\n');
-        //   result = decodeText(raw);                    // ← 有值
-        //   if (result.length < 500) { result += "…"; }  // ← 条件为假，空完成
-        //
-        // QuickJS 按规范把最后那条**空完成**当作脚本值（`undefined`），于是
-        // 前面算好的正文被整个丢掉 —— 症状是正文恒空、日志里没有任何异常。
-        //
-        // 回退到「脚本改写过 `result` 就用它」：书源脚本的通用契约就是
-        // 「输入 `result` → 输出 `result`」，赋值后的值才是它想交出的结果。
-        // 脚本没碰过 `result` 时保持 `undefined`，不把输入原文当输出。
         let v = if v.is_undefined() || v.is_null() {
             eval_script(
                 ctx.clone(),
@@ -3797,15 +3441,6 @@ fn eval_js_inner_with_source(
             v
         };
         globals.set("__result", v)?;
-        // String 包装对象 / java.get 响应对象按 legado 语义转成字符串
-        // String 包装对象按 legado 语义转成字符串。
-        //
-        // `Resp` 对象（java.ajax 的返回、`java.getStrResponse()` 的结果）作为
-        // **脚本返回值**时必须序列化成完整的 StrResponse 信封
-        // (`{body,url,code,headers,isSuccessful}`): loginCheckJs 用
-        // `source.login();java.getStrResponse();` 替换响应，只交出 body 会让
-        // 调用方反序列化出 code=0/空 body 的假响应。仅在需要字符串的场合
-        // (模板拼接、String(...)) 才解包成 body。
         let v: Value = eval_script(
             ctx.clone(),
             "(function (v) {\n\
@@ -3939,13 +3574,6 @@ macro_rules! block_crypt {
     }};
 }
 
-/// Java `Cipher` 风格的对称加解密: `AES|DES|DESede[/ECB|CBC[/PKCS5Padding|NoPadding|ZeroPadding]]`。
-/// 密钥/IV 按 UTF-8 字节解释(与 legado 传字符串时一致)。
-/// `AES/GCM`（AEAD）：加密输出 `密文 || 16 字节 tag`，解密要求输入同形态。
-///
-/// 为什么手写而不用 `aes-gcm` crate：构建环境常常没法拉新依赖，而 GCM 的
-/// 两半都已有现成零件 —— CTR 用 `aes` 的块加密，GHASH 用 `u128` 乘 GF(2^128)。
-/// 实现按 NIST SP 800-38D，`H = E(K, 0^128)`、`J0 = IV || 0^31 || 1`（96 位 IV 时）。
 fn aes_gcm_crypt(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> anyhow::Result<Vec<u8>> {
     use aes::cipher::{BlockEncrypt, KeyInit};
     const TAG_LEN: usize = 16;
@@ -3963,9 +3591,7 @@ fn aes_gcm_crypt(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> anyhow::R
         ($cipher:ty) => {{
             let cipher = <$cipher>::new_from_slice(key)
                 .map_err(|err| anyhow::anyhow!("AES 密钥长度无效: {err}"))?;
-            // H = E(K, 0^128)
             let h = u128::from_be_bytes(encrypt_block(&cipher, &[0u8; 16]));
-            // J0：96 位 IV 直接右补 1；否则用 GHASH(iv || pad || len) 派生。
             let j0 = if iv.len() == 12 {
                 let mut counter = [0u8; 16];
                 counter[..12].copy_from_slice(iv);
@@ -3987,8 +3613,6 @@ fn aes_gcm_crypt(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> anyhow::R
                 y.to_be_bytes()
             };
 
-            // CTR 加解密：从 J0+1 开始计数。解密的输入含 16 字节 tag，
-            // 必须先剥掉再走 CTR —— 否则把 tag 也当密文解出来（往返失败）。
             let ctr_body: &[u8] = if encrypt {
                 data
             } else {
@@ -3998,7 +3622,6 @@ fn aes_gcm_crypt(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> anyhow::R
             let mut counter = j0;
             let mut stream = Vec::with_capacity(ctr_body.len());
             for block_index in 0..ctr_body.len().div_ceil(16) {
-                // 递增低 32 位（GCM 规定）
                 let mut ctr = counter;
                 let n = u32::from_be_bytes([ctr[12], ctr[13], ctr[14], ctr[15]]) + 1;
                 ctr[12..].copy_from_slice(&n.to_be_bytes());
@@ -4013,7 +3636,6 @@ fn aes_gcm_crypt(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> anyhow::R
             }
 
             if encrypt {
-                // tag = GHASH(H, A=空, C) ^ E(K, J0)
                 let mut buf = stream.clone();
                 while buf.len() % 16 != 0 {
                     buf.push(0);
@@ -4032,12 +3654,8 @@ fn aes_gcm_crypt(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> anyhow::R
                 out.extend_from_slice(&tag);
                 Ok(out)
             } else {
-                anyhow::ensure!(
-                    data.len() >= TAG_LEN,
-                    "GCM 密文过短（缺认证标签）"
-                );
+                anyhow::ensure!(data.len() >= TAG_LEN, "GCM 密文过短（缺认证标签）");
                 let (ciphertext, tag) = data.split_at(data.len() - TAG_LEN);
-                // 校验标签后再返回明文，避免把错数据当成功。
                 let mut buf = ciphertext.to_vec();
                 while buf.len() % 16 != 0 {
                     buf.push(0);
@@ -4066,13 +3684,11 @@ fn aes_gcm_crypt(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> anyhow::R
     }
 }
 
-/// GF(2^128) 乘法（GCM 的 GHASH），按 SP 800-38D 的位运算定义。
 fn ghash_mul(x: u128, h: u128) -> u128 {
     const R: u128 = 0xE1 << 120;
     let mut z = 0u128;
     let mut v = h;
     for i in 0..128 {
-        // 从最高位开始遍历 x
         if (x >> (127 - i)) & 1 == 1 {
             z ^= v;
         }
@@ -4096,8 +3712,6 @@ pub(super) fn symmetric_crypt(
         .split('/')
         .map(|p| p.trim().to_ascii_uppercase());
     let algorithm = parts.next().unwrap_or_default();
-    // GCM 是 AEAD：不能走 `block_crypt!` 那套分组模式（无填充、需要认证标签），
-    // 单独分派。书源里 `AES/GCM/NoPadding` 用来解密接口响应与生成签名。
     if parts
         .clone()
         .next()
@@ -4136,7 +3750,6 @@ pub(super) fn symmetric_crypt(
             data
         ),
         "DESEDE" | "TRIPLEDES" | "3DES" => {
-            // 16 字节密钥按 K1K2K1 扩展(Java 需显式 24 字节, 这里宽松处理)
             let mut key24 = key.to_vec();
             if key24.len() == 16 {
                 key24.extend_from_slice(&key[..8]);
@@ -4148,10 +3761,6 @@ pub(super) fn symmetric_crypt(
     }
 }
 
-/// `__sym` 原语: 加密时 data 为明文, 按 format(base64/hex) 输出;
-/// 解密时按 format(base64/hex/auto/raw) 解码输入, 输出 UTF-8 文本。
-///
-/// 全部入参按**文本**（UTF-8）解释。字节序列入参请用 [`symmetric_codec_with_flags`]。
 fn symmetric_codec(
     op: &str,
     transformation: &str,
@@ -4163,12 +3772,6 @@ fn symmetric_codec(
     symmetric_codec_with_flags(op, transformation, key, iv, data, format, 0)
 }
 
-/// 带字节标记的 `__sym` 实现。
-///
-/// `flags` 是 JS 侧 `symmetric()` 传来的位标记: 1=key、2=iv、4=载荷是**字节序列**,
-/// 8=解密结果按**原始字节**返回(图片解密, 见 `coverDecodeJs`)。
-/// 置位的入参按 latin1 逐字节取字节（每个 char 就是一个字节）；未置位的是普通
-/// 文本，按 UTF-8 编码 —— 后者保证 `café` 这类文本 key 不被改写。
 fn symmetric_codec_with_flags(
     op: &str,
     transformation: &str,
@@ -4202,8 +3805,6 @@ fn symmetric_codec_with_flags(
             engine.encode(out)
         });
     }
-    // `raw` 表示调用方已按字节序列还原（每 char 一个字节），直接用；
-    // 其余格式（base64/hex/auto）都是文本编码，仍按文本处理。
     let trimmed = data.trim();
     let is_hex = !trimmed.is_empty()
         && trimmed.len().is_multiple_of(2)
@@ -4215,22 +3816,12 @@ fn symmetric_codec_with_flags(
         _ => decode_base64_lenient(trimmed)?,
     };
     let out = symmetric_crypt(false, transformation, &key_bytes, &iv_bytes, &bytes)?;
-    // flags 位 8: 返回**原始字节**(latin1 承载), 供 `coverDecodeJs`/`imageDecode`
-    // 这类图片解密使用 —— legado 的 `SymmetricCrypto.decrypt` 返回 `ByteArray`,
-    // 图片数据不能过 UTF-8(否则 ≥0x80 的字节全被替换成 U+FFFD, 图片花掉)。
     if flags & 8 != 0 {
         return Ok(latin1_string(&out));
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// 宽松 Base64 解码：按长度补齐缺失的 \`=\` 补位后再解码。
-///
-/// Android 的 \`android.util.Base64\` / hutool \`Base64.decode\`（legado 用的就是它们）
-/// 都能接受缺省补位的输入，例如 22 字符的 \`mPgPm6AQ/x1kMQYOBuq9qw\` 补成 \`==\` 才合法；
-/// 而 Rust 的 \`base64\` STANDARD 引擎严格要求补位，直接解码会报 \`InvalidPadding\`，
-/// 导致书源解密链返回空串（issue #13 的目录名/正文正是这样丢的）。
-/// 这里只补足长度、不改动已有字符；长度模 4 为 1 属于非法输入，交给解码器报错。
 pub(crate) fn decode_base64_lenient(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
     let trimmed = input.trim();
     let mut padded = trimmed.to_string();
@@ -4242,60 +3833,19 @@ pub(crate) fn decode_base64_lenient(input: &str) -> Result<Vec<u8>, base64::Deco
     base64::engine::general_purpose::STANDARD.decode(padded.as_bytes())
 }
 
-/// 把 JS 侧按 latin1 承载的**字节序列**还原成原始字节：每个 `char` 就是一个字节
-/// （JS 侧用 `String.fromCharCode(byte & 0xff)` 构造，因此正常情况下必然 ≤U+00FF）。
-///
-/// 只有确认入参是字节序列时才可调用（JS 侧 `__sym` 的 flags 位、`raw` 解密格式、
-/// `__http_bytes` 的 body）。普通文本 key 走 `str::as_bytes`（UTF-8）：
-/// 「字符是否全 ≤0xFF」不能用来判断，`café` 这类文本会被误认成字节序列。
-///
-/// 对超出范围的字符按低 8 位取值（与 JS 侧 `charCodeAt(i) & 0xff` 一致），
-/// 不做断言/panic：入参来自书源脚本，不能让异常输入中断求值。
 fn latin1_bytes(value: &str) -> Vec<u8> {
     value.chars().map(|c| (c as u32 & 0xFF) as u8).collect()
 }
 
-/// `latin1_bytes` 的逆操作：把任意字节按「每 char 一个字节」编码成字符串。
-///
-/// JS 侧用 `charCodeAt(i) & 0xff` 还原，因此 ≥0x80 的字节不会被 UTF-8 改写。
 fn latin1_string(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| *byte as char).collect()
 }
 
-/// 在 QuickJS 里求值一段脚本。
-///
-/// Rhino(legado 手机端用的引擎)比正式规范宽松, 书源里大量依赖这层宽容, 桌面端
-/// 用 QuickJS(严格按 ES 解析)会直接 SyntaxError, 整个书源报废 —— 而手机端正常。
-/// 已知两类, 且都只在**解析失败**后才补救(不预改写, 免得上无关脚本被改动):
-///
-/// 1. **裸解构箭头形参**: `rows.map([a, b] => …)` / `rows.map({a} => …)`。
-///    正式语法要求 `([a, b])` / `({a})`, QuickJS 报 `Unexpected token '=>'`。
-/// 2. **`let`/`const` 重声明同名形参**:
-///
-///    ```js
-///    function GetUrl(path, params, sourceUrl) {
-///      let sourceUrl = sourceUrl || "…";   // 与形参同名
-///    }
-///    ```
-///
-///    正式规范里 `let`/`const` 绝不能与形参同名, Rhino 允许, QuickJS 报
-///    `invalid redefinition of parameter name`。改成 `var` 语义等价(函数作用域)
-///    且合法 —— 书源本来指望的就是「给形参一个默认值」。
-///
-/// 两个补丁依次叠加尝试, 任一步改写成功就重跑; 都不适用时保留原始错误。
 fn eval_script<'js>(ctx: rquickjs::Ctx<'js>, script: &str) -> anyhow::Result<Value<'js>> {
     let failure = match eval_script_raw(ctx.clone(), script) {
         Ok(value) => return Ok(value),
         Err(err) => err,
     };
-    // 只在「原样脚本连解析都没通过」时重试。
-    //
-    // 书源脚本会发请求、写变量, 有副作用; 若首轮已执行到运行期才抛错, 再跑一遍
-    // 会把副作用做第二次, 所以必须先确认失败发生在解析阶段。
-    //
-    // 判定不靠错误文案(JSON.parse 这类运行期异常文本里同样有 "expecting ...",
-    // 关键词匹配会认错), 而是把脚本塞进一个**从不调用**的函数体里求值:
-    // 函数体只做语法解析、不执行, 解析失败才说明脚本本身有语法错误。
     if !script_fails_to_parse(ctx.clone(), script) {
         return Err(failure);
     }
@@ -4317,26 +3867,17 @@ fn eval_script<'js>(ctx: rquickjs::Ctx<'js>, script: &str) -> anyhow::Result<Val
     eval_script_raw(ctx.clone(), &current)
 }
 
-/// 判断脚本是否存在**语法**错误(而不是运行期错误)。
-///
-/// 做法是把脚本放进一个从不调用的函数体里求值: 函数体只会被解析、不会执行,
-/// 因此不会触发脚本里的网络请求或写变量等副作用; 解析失败即说明脚本本身语法不成立。
-///
-/// 已知边界: 顶层 `return` 这类只在脚本上下文合法的写法, 在函数体里反而合法,
-/// 此时会判定为「不是语法错误」而不重试 —— 宁可少救, 不冒重复执行副作用的风险。
 fn script_fails_to_parse(ctx: rquickjs::Ctx<'_>, script: &str) -> bool {
     let probe = format!("(function () {{\n{script}\n}})");
     eval_script_raw(ctx, &probe).is_err()
 }
 fn eval_script_raw<'js>(ctx: rquickjs::Ctx<'js>, script: &str) -> anyhow::Result<Value<'js>> {
-    // legado(Rhino) 是非严格模式; 混淆脚本常依赖 sloppy 语义(如顶层 this 指向全局)
     let mut options = EvalOptions::default();
     options.strict = false;
     let _deadline = ScriptDeadline::start();
     match ctx.eval_with_options(script, options) {
         Ok(v) => Ok(v),
         Err(e) => {
-            // 中断(取消 / 超时)不是脚本的语法或逻辑错误, 先按原因返回。
             if let Some(reason) = stop_reason() {
                 return Err(reason);
             }
@@ -4360,14 +3901,7 @@ fn eval_script_raw<'js>(ctx: rquickjs::Ctx<'js>, script: &str) -> anyhow::Result
     }
 }
 
-/// 给「裸解构箭头形参」补圆括号: [a, b] => ... 改写成 ([a, b]) => ...。
-///
-/// 只在解析失败后调用, 所以实现从简: 逐字符扫描, 跳过字符串/模板串/注释, 遇到
-/// "=>" 且左侧紧邻 ']' 或 '}' 时回溯到配对的括号; 只有该括号真的处在「形参表
-/// 位置」(前面不是标识符/')'/']'/'}'/'.', 以排除下标与成员访问)才改写。
-/// 没改写成功返回 None, 让调用方保留原始错误。
 fn patch_bare_destructuring_arrow_params(script: &str) -> Option<String> {
-    // 单引号 / 双引号 / 反引号与反斜杠用码点写, 免去多层转义。
     const QUOTE_SINGLE: char = '\u{27}';
     const QUOTE_DOUBLE: char = '\u{22}';
     const BACKTICK: char = '\u{60}';
@@ -4403,8 +3937,6 @@ fn patch_bare_destructuring_arrow_params(script: &str) -> Option<String> {
             }
             continue;
         }
-        // 正则字面量: `/a]=>b/.test(s)` 里的 `]`/`}` 不是箭头形参。
-        // 只按「上一个有效字符处于表达式位置」判断, 避免把除号当正则开头。
         if c == '/' && regex_literal_can_start(&out) {
             out.push(c);
             i += 1;
@@ -4430,7 +3962,6 @@ fn patch_bare_destructuring_arrow_params(script: &str) -> Option<String> {
                     break;
                 }
             }
-            // 吃掉 flags
             while i < chars.len() && chars[i].is_ascii_alphabetic() {
                 out.push(chars[i]);
                 i += 1;
@@ -4474,27 +4005,6 @@ fn patch_bare_destructuring_arrow_params(script: &str) -> Option<String> {
     changed.then(|| out.into_iter().collect())
 }
 
-/// 把「`let`/`const` 重声明同名形参」改成 `var`。
-///
-/// 书源里有这种写法（Rhino 允许、正式规范不允许）：
-///
-/// ```js
-/// function GetUrl(path, params, sourceUrl) {
-///   let sourceUrl = sourceUrl || "https://…";   // SyntaxError: 与形参同名
-/// }
-/// ```
-///
-/// ES 规范规定 `let`/`const` 声明绝不能与同作用域的形参同名（即使非严格模式），
-/// QuickJS 严格照办并报 `invalid redefinition of parameter name`；Rhino 宽松放行。
-/// 书源的本意就是「给形参一个默认值」，`var` 在函数作用域里语义等价且合法。
-///
-/// 只改「确实与所在函数的形参同名」的那些声明，其余 `let`/`const` 一律不动 ——
-/// 改成 `var` 会扩大作用域，可能撞上块外的同名变量，不能无差别替换。
-///
-/// 实现从简（只在解析失败后调用）：逐字符扫描，跳过字符串/模板串/注释/正则，
-/// 跟踪函数体的花括号层级与**直接子级**形参名集合，遇到 `let|const <名字> =`
-/// 且该名字在本层形参里时，把这一个关键字换成 `var`。
-/// 供测试观察补丁结果（词法扫描容易写错，需要能直接看改写后的源码）。
 pub fn patch_let_redeclared_params_for_test(script: &str) -> Option<String> {
     patch_let_redeclared_params(script)
 }
@@ -4507,14 +4017,12 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
     const NEWLINE: char = '\u{A}';
 
     let chars: Vec<char> = script.chars().collect();
-    // 每层函数体: (花括号深度, 该函数的形参名集合)
     let mut scopes: Vec<(i32, std::collections::HashSet<String>)> = Vec::new();
     let mut depth: i32 = 0;
     let mut out: Vec<char> = Vec::with_capacity(chars.len() + 16);
     let mut changed = false;
     let mut i = 0usize;
 
-    // 读一个标识符（从 i 开始），返回 (名字, 结束位置)。
     fn read_ident(chars: &[char], mut at: usize) -> (String, usize) {
         let start = at;
         while at < chars.len()
@@ -4528,7 +4036,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
     while i < chars.len() {
         let c = chars[i];
 
-        // 字符串 / 模板串：原样复制。
         if c == QUOTE_SINGLE || c == QUOTE_DOUBLE || c == BACKTICK {
             out.push(c);
             i += 1;
@@ -4545,7 +4052,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
             }
             continue;
         }
-        // 行注释。
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
             while i < chars.len() && chars[i] != NEWLINE {
                 out.push(chars[i]);
@@ -4553,7 +4059,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
             }
             continue;
         }
-        // 块注释。
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
             out.push('/');
             out.push('*');
@@ -4570,7 +4075,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
             }
             continue;
         }
-        // 正则字面量。
         if c == '/' && regex_literal_can_start(&out) {
             out.push(c);
             i += 1;
@@ -4603,7 +4107,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
             continue;
         }
 
-        // `function name(params) {` —— 记下形参名，等遇到 `{` 时开作用域。
         let rest: String = chars[i..chars.len().min(i + 8)].iter().collect();
         if rest.starts_with("function")
             && !out
@@ -4614,7 +4117,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
                 out.push(ch);
             }
             i += "function".len();
-            // 函数名（可省略）。
             while i < chars.len() && chars[i].is_whitespace() {
                 out.push(chars[i]);
                 i += 1;
@@ -4648,7 +4150,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
                             }
                         }
                         _ => {
-                            // 收集形参名（跳过解构与默认值的粗粒度处理：只认纯标识符）。
                             if level == 1
                                 && (ch.is_alphanumeric() || ch == '_' || ch == '$')
                                 && !out
@@ -4667,7 +4168,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
                         }
                     }
                 }
-                // 等函数体的 `{`。
                 let mut pending = Some(params);
                 while i < chars.len() {
                     if chars[i] == '{' {
@@ -4687,7 +4187,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
             continue;
         }
 
-        // `let x =` / `const x =`：若 x 在当前函数形参里，换成 `var`。
         let is_let = rest.starts_with("let")
             && !chars
                 .get(i + 3)
@@ -4702,7 +4201,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
                 .is_some_and(|p| p.is_alphanumeric() || *p == '_' || *p == '$' || *p == '.')
         {
             let kw_len = if is_let { 3 } else { 5 };
-            // 跳过关键字与空白，读变量名。
             let mut at = i + kw_len;
             while at < chars.len() && chars[at].is_whitespace() {
                 at += 1;
@@ -4715,7 +4213,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
                     .find(|(d, _)| *d == depth)
                     .is_some_and(|(_, params)| params.contains(&name));
             if shadowed {
-                // 只替换关键字本身，其余原样（缩进、空白都保留）。
                 for ch in "var".chars() {
                     out.push(ch);
                 }
@@ -4729,7 +4226,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
             }
         }
 
-        // 维护花括号层级。
         if c == '{' {
             depth += 1;
         } else if c == '}' {
@@ -4743,10 +4239,6 @@ fn patch_let_redeclared_params(script: &str) -> Option<String> {
     changed.then(|| out.into_iter().collect())
 }
 
-/// `/` 是否可能开始一个正则字面量(而不是除号)。
-///
-/// 判断标准只看前一个有效字符: 紧跟在值(标识符、`)`、`]`、字符串等)之后的 `/`
-/// 是除号, 其余位置(行首、`=`、`(`、`,`、`return` 之后)按正则处理。
 fn regex_literal_can_start(out: &[char]) -> bool {
     let mut idx = out.len();
     while idx > 0 && out[idx - 1].is_whitespace() {
@@ -4767,7 +4259,6 @@ fn regex_literal_can_start(out: &[char]) -> bool {
         || prev == '`')
 }
 
-/// "=>" 左侧若是裸解构形参, 返回其起始括号在 out 中的下标。
 fn bare_destructuring_param_open(out: &[char]) -> Option<usize> {
     let mut end = out.len();
     while end > 0 && out[end - 1].is_whitespace() {
@@ -4798,7 +4289,6 @@ fn bare_destructuring_param_open(out: &[char]) -> Option<usize> {
         }
     }
     let open_idx = open_idx?;
-    // 括号前是标识符/")"/"]"/"}"/"." 时, 这是下标或成员访问, 不是形参表。
     let mut before = open_idx;
     while before > 0 && out[before - 1].is_whitespace() {
         before -= 1;
@@ -4850,8 +4340,6 @@ fn active_js_lib_script() -> String {
     source
 }
 
-/// 组装 jsLib。JSON 对象形式 `{"name": "https://...js"}` 按 legado 逐个下载 URL 值;
-/// 返回 (源码, 是否全部成功)。下载失败的条目跳过, 不影响其余条目与规则执行。
 fn compile_js_lib(js_lib: &str) -> (String, bool) {
     let trimmed = js_lib.trim();
     if trimmed.starts_with('{') {
@@ -4881,8 +4369,6 @@ fn js_lib_cache_path(url: &str) -> Option<PathBuf> {
     })
 }
 
-/// URL 条目: 优先读磁盘缓存(与 legado 相同, 永不过期; 修改 jsLib 后按新 URL 重新下载),
-/// 否则下载并落盘。非 URL 条目按内联脚本处理。
 fn resolve_js_lib_entry(entry: &str) -> anyhow::Result<String> {
     let value = entry.trim();
     if !(value.starts_with("http://") || value.starts_with("https://")) {
@@ -4934,17 +4420,6 @@ fn java_time_format(timestamp: i64) -> String {
     }
 }
 
-/// legado `java.digestHex(data, algorithm)`: 计算 MD5/SHA-1/SHA-224/SHA-256/SHA-384/SHA-512 摘要(hex)
-/// 把字节序列序列化成 JSON 数组字符串，交给 JS 侧 `JSON.parse` 成普通数组。
-///
-/// legado 的 `java.base64DecodeToByteArray` / `hexDecodeToByteArray` 返回 Rhino 的
-/// `ByteArray`，脚本按数组使用（`.length`、`.slice(start, end)`、按索引取值），
-/// 并把它当 key/iv 传给 `createSymmetricCrypto`。
-///
-/// 这里不直接返回 `TypedArray`：`TypedArray<'js, T>` 对 `'js` **不变**，而宿主函数
-/// 都注册在 `with_reusable_context` 的 `impl FnOnce(Ctx<'_>, bool) -> Result<T>`
-/// 闭包里（`T` 是固定类型），拿不到与 ctx 一致的生命周期。走 JSON 数组既避开这个
-/// 约束，也天然满足 `.length` / `.slice()` / 索引三种用法。
 fn bytes_to_json_array(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 4 + 2);
     out.push('[');
@@ -4972,7 +4447,6 @@ fn java_digest_hex(input: &str, algorithm: &str) -> anyhow::Result<String> {
     Ok(out)
 }
 
-/// legado `java.digestBase64Str(data, algorithm)`: 同上但 base64 输出
 fn java_digest_base64(input: &str, algorithm: &str) -> anyhow::Result<String> {
     let bytes = input.as_bytes();
     let out = match normalize_digest_name(algorithm).as_str() {
@@ -4987,23 +4461,11 @@ fn java_digest_base64(input: &str, algorithm: &str) -> anyhow::Result<String> {
     Ok(out)
 }
 
-/// legado `java.HMacHex(data, algorithm, key)`: HMAC 摘要(hex)
-/// 供 `js_binary` 的 `mac` op 复用：按**字节**输入算 HMAC，返回十六进制。
-///
-/// `javax.crypto.Mac.getInstance(...).doFinal(bytes)` 的输入是字节数组，
-/// 直接走 `java_hmac_hex`（`&str`）会先把字节转文本再取 UTF-8 字节，非 UTF-8
-/// 的二进制签名数据会被改写。
-///
-/// 算法名归一化与 `java.HMacHex` / `HMacBase64` 共用 [`normalize_digest_name`]，
-/// 不要另写一份：前缀处理不一致会让其中一条路径静默返回空串。
 pub(crate) fn java_hmac_hex_bytes(
     key: &[u8],
     algorithm: &str,
     data: &[u8],
 ) -> anyhow::Result<String> {
-    // 必须**直接用字节**算：早期实现把 key/data 按 ISO-8859-1 转成 `&str` 再取
-    // UTF-8 字节，等于把每个高位字节膨胀成两字节，摘要完全对不上 —— 而书源的
-    // 密钥常由 `SecureRandom` 生成，非 UTF-8 是常态。
     macro_rules! hmac_bytes {
         ($ty:ty) => {{
             use hmac::Mac as _;
@@ -5028,16 +4490,10 @@ fn java_hmac_hex(input: &str, algorithm: &str, key: &str) -> anyhow::Result<Stri
     java_hmac(input, algorithm, key, true)
 }
 
-/// legado `java.HMacBase64(data, algorithm, key)`: HMAC 摘要(base64)
 fn java_hmac_base64(input: &str, algorithm: &str, key: &str) -> anyhow::Result<String> {
     java_hmac(input, algorithm, key, false)
 }
 
-/// 通用 HMAC 计算, 按算法名分发到对应摘要类型。
-///
-/// 未知算法**返回错误**而不是空串：legado 的 `Mac.getInstance(未知名)` 抛
-/// `NoSuchAlgorithmException`，书源调试面板能直接指出算法名写错；返回空串
-/// 只会让服务端回 `Invalid Signature`，无从定位。
 fn java_hmac(input: &str, algorithm: &str, key: &str, hex_out: bool) -> anyhow::Result<String> {
     let key_bytes = key.as_bytes();
     let name = normalize_digest_name(algorithm);
@@ -5050,7 +4506,6 @@ fn java_hmac(input: &str, algorithm: &str, key: &str, hex_out: bool) -> anyhow::
         "SHA-512" => hmac_sha512(input, key_bytes, hex_out),
         _ => anyhow::bail!("不支持 HMAC 算法 {algorithm}"),
     };
-    // `new_from_slice` 只会因空密钥失败；显式报错同样比空串好排查。
     encoded.ok_or_else(|| anyhow::anyhow!("HMAC 初始化失败（算法 {algorithm}）"))
 }
 
@@ -5076,20 +4531,7 @@ hmac_impl!(hmac_sha256, Sha256);
 hmac_impl!(hmac_sha384, Sha384);
 hmac_impl!(hmac_sha512, Sha512);
 
-/// 归一化**摘要**算法名，返回 `MD5` / `SHA-1` / … 这样的基准名。
-///
-/// 兼容三种写法（书源里都出现过）：
-/// - 规范名 `SHA-1` / `MD5`；
-/// - 无连字符 `SHA1` / `SHA256`（Java 的 `MessageDigest.getInstance` 也认）；
-/// - JCA 的 HMAC 前缀写法 `HmacSHA1` / `HmacSHA256` —— 书源常把
-///   `HMacHex` 的算法名直接抄到 `digestHex` 上。legado 的
-///   `DigestUtil.digester("HmacSHA1")` 会抛 `NoSuchAlgorithmException`，
-///   但把 `HmacSHA1` 认成 `SHA-1` 并不会算错（HMAC 的底层摘要就是它），
-///   因此这里接受它 —— 比让整条规则失败更有用。
-///
-/// 认不出的名字原样返回（大写、去连字符），由调用方的 match 落到错误分支。
 fn normalize_digest_name(algorithm: &str) -> String {
-    // `HmacSHA-256` 与 `HmacSHA256` 都要认：先统一去掉连字符再比对。
     let compact = algorithm.trim().to_ascii_uppercase().replace('-', "");
     let bare = compact.strip_prefix("HMAC").unwrap_or(&compact);
     match bare {
@@ -5103,11 +4545,6 @@ fn normalize_digest_name(algorithm: &str) -> String {
     }
 }
 
-/// 繁 → 简映射对（`T2S_PAIRS` 按「繁体简体」两两成对排列）。
-///
-/// 数据源: Windows `LCMapStringEx(zh-TW, LCMAP_SIMPLIFIED_CHINESE)` 逐字转换
-/// 生成（2473 对，覆盖 CJK 基本区），因此无需引入 OpenCC 依赖。
-/// legado 的 `java.t2s` 用它把繁体源站的章节名/正文转成简体。
 const T2S_PAIRS: &str = concat!(
     "丟丢並并亂乱亙亘亞亚伋汲伕夫佇伫佈布佔占佪徊併并來来侖仑侶侣侷局俁俣係系俠侠倀伥",
     "倆俩倉仓個个們们倖幸倣仿倫伦偉伟側侧偵侦偺咱偽伪傑杰傖伧傘伞備备傢家傭佣傯偬傳传",
@@ -5235,7 +4672,6 @@ const T2S_PAIRS: &str = concat!(
     "齡龄齣出齦龈齧啮齪龊齬龉齲龋齷龌龍龙龐庞龔龚龕龛龜龟"
 );
 
-/// 构建繁→简映射（首次调用时解析，之后复用）。
 fn t2s_map() -> &'static HashMap<char, char> {
     static MAP: OnceLock<HashMap<char, char>> = OnceLock::new();
     MAP.get_or_init(|| {
@@ -5249,13 +4685,11 @@ fn t2s_map() -> &'static HashMap<char, char> {
     })
 }
 
-/// legado `java.t2s(s)`: 繁体转简体。
 fn java_t2s(input: &str) -> String {
     let map = t2s_map();
     input.chars().map(|c| *map.get(&c).unwrap_or(&c)).collect()
 }
 
-/// `java.s2t(s)`: 简体转繁体（上表反向；同一简体对应多个繁体时取表中最后一个）。
 fn java_s2t(input: &str) -> String {
     static REVERSE: OnceLock<HashMap<char, char>> = OnceLock::new();
     let reverse = REVERSE.get_or_init(|| t2s_map().iter().map(|(t, s)| (*s, *t)).collect());
@@ -5264,7 +4698,6 @@ fn java_s2t(input: &str) -> String {
         .map(|c| *reverse.get(&c).unwrap_or(&c))
         .collect()
 }
-/// legado `java.htmlFormat(str)`: 解码 HTML 实体为纯文本
 fn java_html_format(input: &str) -> String {
     input
         .replace("&amp;", "&")
@@ -5275,14 +4708,12 @@ fn java_html_format(input: &str) -> String {
         .replace("&nbsp;", " ")
 }
 
-/// legado `java.toNumChapter(s)`: 把「第N章/第N话」等还原为数字编号
 fn java_to_num_chapter(input: &str) -> String {
     static RE: Lazy<regex::Regex> =
         Lazy::new(|| regex::Regex::new(r"(?i)(第?\s*([0-9０-９]{1,9})\s*[章卷话集回])").unwrap());
     let re = &*RE;
     if let Some(caps) = re.captures(input) {
         if let Some(num) = caps.get(2) {
-            // 全角数字转半角
             let mut n: String = num.as_str().to_string();
             let full: Vec<(char, char)> = "０１２３４５６７８９"
                 .chars()
@@ -5297,21 +4728,17 @@ fn java_to_num_chapter(input: &str) -> String {
     String::new()
 }
 
-/// legado `java.timeFormatUTC(timestamp, format, sh)`: 按东八区偏移格式化时间
 fn java_time_format_utc(timestamp: i64, format: &str, sh: i64) -> String {
     let secs = if timestamp > 1_000_000_000_000 {
         timestamp / 1000
     } else {
         timestamp
     };
-    // Legado 书源用 Java/SimpleDateFormat 格式串(如 yyyy-MM-dd HH:mm),
-    // chrono 需要 %Y-%m-%d %H:%M 格式。空格式回退到默认。
     let fmt = if format.is_empty() {
         "%Y-%m-%d %H:%M".to_string()
     } else {
         java_date_format_to_chrono(format)
     };
-    // sh 是 UTC 偏移小时数, legado 默认东八区(8)
     let offset_secs = sh * 3600;
     let dt = Utc
         .timestamp_opt(secs, 0)
@@ -5323,28 +4750,22 @@ fn java_time_format_utc(timestamp: i64, format: &str, sh: i64) -> String {
     }
 }
 
-/// 把 Java SimpleDateFormat 格式串转换为 chrono strftime 格式串。
-/// 只转换书源中常见的日期/时间模式字母; 不支持的字母原样保留(chrono 会忽略)。
 fn java_date_format_to_chrono(format: &str) -> String {
     let mut out = String::with_capacity(format.len() * 2);
     let chars: Vec<char> = format.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        // 跳过单引号内的字面量(SimpleDateFormat 用 '' 转义)
         if c == '\'' {
-            // 找到配对的单引号
             if let Some(end) = chars[i + 1..].iter().position(|&ch| ch == '\'') {
                 let literal: String = chars[i + 1..i + 1 + end].iter().collect();
                 out.push_str(&literal);
                 i = i + 1 + end + 1;
             } else {
-                // 不配对, 当字面量
                 i += 1;
             }
             continue;
         }
-        // 统计连续相同字母的长度(模式字母可重复, 如 yyyy/MM)
         let mut j = i + 1;
         while j < chars.len() && chars[j] == c {
             j += 1;
@@ -5364,7 +4785,6 @@ fn java_date_format_to_chrono(format: &str) -> String {
             'D' => "%j",
             'z' | 'Z' => "%z",
             _ => {
-                // 非模式字母(分隔符、中文等)原样输出
                 let literal: String = chars[i..j].iter().collect();
                 out.push_str(&literal);
                 i = j;
@@ -5377,7 +4797,6 @@ fn java_date_format_to_chrono(format: &str) -> String {
     out
 }
 
-/// 0..1 的伪随机数(无外部依赖, 供 java.random 使用)
 fn rand_like() -> f64 {
     #[cfg(not(test))]
     {
@@ -5386,7 +4805,6 @@ fn rand_like() -> f64 {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
-        // 用纳秒低位与一个固定大数做取模, 产生稳定分布
         ((nanos as u64).wrapping_mul(1_103_515_245) % 10_000) as f64 / 10_000.0
     }
     #[cfg(test)]
@@ -5408,8 +4826,6 @@ fn random_string(len: i32) -> String {
         .collect()
 }
 
-/// 发起 JS 网络请求, 返回 `{body, code, url, headers}`; 失败时 code=0 并记录日志。
-/// 书源 header 作为默认请求头, 脚本显式传入的同名头覆盖之。
 fn js_request(
     method: &str,
     url: &str,
@@ -5434,10 +4850,6 @@ fn latin1_bytes_string(bytes: &[u8]) -> String {
     bytes.iter().map(|b| *b as char).collect()
 }
 
-/// 按 charset 标签取编码器。
-///
-/// 未知标签或空标签一律按 UTF-8 —— 与 Java 侧 `charsetName.toCharset()`
-/// 拿不到编码器时的回落一致, 避免书源传了怪标签就整条规则抛错。
 fn encoding_for_label(label: &str) -> &'static encoding_rs::Encoding {
     let trimmed = label.trim();
     if trimmed.is_empty() {
@@ -5446,9 +4858,6 @@ fn encoding_for_label(label: &str) -> &'static encoding_rs::Encoding {
     encoding_rs::Encoding::for_label(trimmed.as_bytes()).unwrap_or(encoding_rs::UTF_8)
 }
 
-/// `java.net.URL(...).openConnection()` 形态的字节级请求: 请求体按 latin1
-/// 还原成原始字节发送, 响应体按 latin1 原样回传(不解码字符集、不自动解压),
-/// 由脚本自己决定如何解释。
 fn js_http_bytes(
     method: &str,
     url: &str,
@@ -5470,31 +4879,13 @@ fn js_http_bytes(
     )
 }
 
-/// 解析 JS 网络请求的重试次数。
-///
-/// 默认值分两条路:
-///
-/// - 文本路径(`java.ajax`/`java.get`)沿用 legado 的宽松语义, 保持 2 次重试;
-/// - 字节路径走的是 `Packages.java.net.URL(...).openConnection()` —— 真实 Java
-///   的 HttpURLConnection **不会自动重试**, 书源脚本自己负责。本层的
-///   connectTimeout/readTimeout 是空实现, 多一次重试就多一份宿主超时的等待。
 fn js_request_retry(options: &JsonValue, raw_response: bool) -> usize {
     let default_retry = if raw_response { 0 } else { 2 };
     options["retry"].as_u64().unwrap_or(default_retry).min(5) as usize
 }
 
-/// 面板请求的宿主超时上限(秒)。
-///
-/// 面板里大量 `<img>`/`fetch` 指向第三方 CDN, 连不通是常态。手机端 legado 面板的
-/// `java.ajax`/`get`/`post` 默认 callTimeout 就是 9s(见 WebJsExtensions.kt), 这里对齐:
-/// 面板首屏不该被不可达的头像 URL 按书源长超时挂着。
 const PANEL_REQUEST_TIMEOUT_SECS: u64 = 9;
 
-/// 面板请求要不要沿用书源的 `concurrentRate`。
-///
-/// 面板里每个头像/封面都会单独发一次请求, 把它们塞进书源限速队列后, 用户在
-/// 面板里做的下一次真实请求(如翻页拉段评)要排在几十张图片后面。实测该类书源
-/// (`concurrentRate=1/1000`) + 24 个并发头像会把一次段评请求从 ~0.9s 拖到 24.8s。
 fn js_concurrent_rate(panel_request: bool, source_rate: Option<String>) -> Option<String> {
     if panel_request {
         None
@@ -5503,19 +4894,10 @@ fn js_concurrent_rate(panel_request: bool, source_rate: Option<String>) -> Optio
     }
 }
 
-/// 面板请求的宿主超时: 取**全局请求超时**与 [`PANEL_REQUEST_TIMEOUT_SECS`] 的较小值。
-///
-/// 参数来自 `HttpClient::timeout_secs`(配置项 `request_timeout_secs`, 默认 15s),
-/// 不是书源上的单源超时 —— 书源没有这个字段。取较小值只是为了避免某些部署把
-/// 全局超时配得比面板上限还短时被面板策略反手放大。
 fn js_panel_timeout_secs(global_timeout_secs: u64) -> u64 {
     global_timeout_secs.min(PANEL_REQUEST_TIMEOUT_SECS)
 }
 
-/// 面板请求的重试次数: 保持 Java `HttpURLConnection` 语义(不自动重试)。
-///
-/// 面板里一个头像 URL 不可达时, 若沿用书源文本路径的 2 次重试, 单个资源就要
-/// 挂满 3 个超时窗口, 首屏 50 条段评的头像会把它放大成分钟级等待。
 fn js_panel_retry(options: &JsonValue) -> usize {
     options["retry"].as_u64().unwrap_or(0).min(5) as usize
 }
@@ -5566,14 +4948,10 @@ fn js_request_with_bytes(
         merged.push(("User-Agent".to_string(), DEFAULT_JS_USER_AGENT.to_string()));
     }
     let source = active_source();
-    // `panel` 由面板桥(见 `run_panel_request_inner`)注入。
     let panel_request = options
         .get("panel")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    // 面板请求(见 `js_panel_*`)不参与书源的并发限速: 面板首屏会给每条段评拉头像,
-    // 该类书源 concurrentRate=1/1000 时这些静态资源会排满限速队列, 用户再点下一段
-    // 段评就得排在几十个头像请求后面(实测 24 个并发头像把一次段评请求拖到 24.8s)。
     let concurrent_rate = js_concurrent_rate(panel_request, source.concurrent_rate.clone());
     let http = source
         .http
@@ -5585,10 +4963,6 @@ fn js_request_with_bytes(
         .find(|(key, _)| key.eq_ignore_ascii_case("proxy"))
         .map(|(_, value)| value.clone());
     merged.retain(|(key, _)| !key.eq_ignore_ascii_case("proxy"));
-    // 默认跟随重定向; `java.get/head/post` 显式关掉(legado
-    // `Jsoup.connect(...).followRedirects(false)`, 见 `js_http_with_redirect`)。
-    // 这个开关只影响**选哪个 client**, 不进 RequestSpec: 客户端本身决定了
-    // reqwest 的 redirect policy。
     let follow_redirects = options
         .get("follow_redirects")
         .and_then(|value| value.as_bool())
@@ -5618,12 +4992,7 @@ fn js_request_with_bytes(
     };
     let outcome = run_blocking_http(move || -> anyhow::Result<JsonValue> {
         let http = http?;
-        // `StrResponse.callTime()` 的计时起点：与 legado `getStrResponse` 一致，
-        // 从「发起这次请求」开始算到读完 body 为止（见下方 elapsed_ms）。
         let started = std::time::Instant::now();
-        // 带自定义 `proxy` 头的请求要另建 client(书源 client 的代理是固定的)。
-        // 注意: 面板请求的短超时不是靠这里, 而是下面给 `spec.timeout` 做 per-request
-        // 覆盖 —— 它优先于 client 自身的超时, 且不需要重建连接池。
         let client = if let Some(proxy) = proxy
             .as_deref()
             .filter(|v| Some(*v) != http.proxy.as_deref())
@@ -5658,11 +5027,6 @@ fn js_request_with_bytes(
         } else {
             http.client
         };
-        // 面板请求(浏览器 `fetch` 过桥的那些)只压单次超时, 不重建 client:
-        // 面板首屏会并发几十个头像, 每次新建 reqwest::Client 就得重做一轮 TLS
-        // 握手/连接池, 反而更慢。`timeout` 是 per-request 覆盖, 连接池照旧复用。
-        // `follow_redirects` 交由 fetcher 执行：它会在每一跳按新地址重建 `Host`，
-        // 换域跳转才不会带着旧域的 `Host` 打转（详见 `fetcher::fetch_inner`）。
         let spec = RequestSpec {
             follow_redirects,
             ..spec
@@ -5689,10 +5053,6 @@ fn js_request_with_bytes(
                 concurrent_rate.as_deref(),
             ))?
         };
-        // `StrResponse.callTime()` 的耗时口径：legado 在 `getStrResponse` 里包的是
-        // **整个请求**（建连 + 读完 body），见 `AnalyzeUrl.kt` 的
-        // `connectionTime = System.currentTimeMillis() - startTime`。
-        // 这里同样包住 `session.request*` 的整个调用，而不是只量建连。
         let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u64;
         let headers = response
             .headers
@@ -5710,36 +5070,18 @@ fn js_request_with_bytes(
     });
     let value = outcome.unwrap_or_else(|e| {
         if panel_request {
-            // 面板里大量头像/封面指向第三方 CDN, 连不通是常态; 这类失败由面板
-            // 自己的 Promise catch 兜底, 不该混进书源日志(会盖住真正的书源错误,
-            // 也让人误以为段评加载失败)。需要排查时把日志级别调到 debug。
             tracing::debug!(target: "reader::js", "[panel] 请求失败: {e:#}");
         } else {
             push_js_log(format!("[http] 请求失败: {e:#}"));
         }
         json!({ "body": "", "code": 0, "url": url, "headers": {}, "call_time": 0 })
     });
-    // legado `java.getStrResponse()` 无参时返回"最近一次请求的响应"。
-    //
-    // 两类响应不写这个槽位:
-    // - 字节级响应(原始二进制)不是文本 StrResponse, 否则依赖最近响应的
-    //   `loginCheckJs` 会读到无法按行解析的原始字节;
-    // - 面板里的浏览器 `fetch`(见 `js_panel_fetch`)。手机端这类请求由 WebView
-    //   直连发出, 根本不经过 Java 桥, 因此没有"最近响应"副作用; 若在这里写入,
-    //   面板首屏几十张头像会把书源真正的接口响应顶掉, `java.getStrResponse()`
-    //   随后读到一张图片的信封。
     if !raw_response && !panel_request {
         LAST_RESPONSE.with(|cell| cell.replace(Some(value.to_string())));
     }
     value
 }
 
-/// 面板里浏览器 `fetch` 形态的请求: 强制注入 `panel` 标志。
-///
-/// `panel` 让 `js_request_with_bytes` 跳过书源并发限速、不自动重试、并把单次
-/// 超时压到 [`PANEL_REQUEST_TIMEOUT_SECS`]。面板首屏会给每条段评拉头像, 这些
-/// 第三方静态资源连不通是常态, 不该占着书源限速队列, 也不该按书源长超时干等;
-/// 手机端同样的请求是 WebView 直连, 本来就不经过书源限速器。
 fn js_panel_fetch(
     method: &str,
     url: &str,
@@ -5758,8 +5100,6 @@ fn js_panel_fetch(
     )
 }
 
-/// 给请求选项打上 `panel` 标记。面板桥构造选项时必须走这里, 否则限速/超时/
-/// 重试三条面板专用策略都会静默失效(调用点分散在 http 与 connect 两条路)。
 fn with_panel_flag(mut options: JsonValue) -> JsonValue {
     if let Some(map) = options.as_object_mut() {
         map.insert("panel".to_string(), JsonValue::Bool(true));
@@ -5777,8 +5117,6 @@ fn js_http(
     js_http_with_redirect(method, url, body, headers, default_headers, true)
 }
 
-/// `__http` 的宿主实现。`follow_redirects` 为 false 时走不跟随 3xx 的 client,
-/// 并把 3xx 响应的 `Location` 原样交回脚本(legado `java.get/head/post` 语义)。
 fn js_http_with_redirect(
     method: &str,
     url: &str,
@@ -5793,7 +5131,6 @@ fn js_http_with_redirect(
     js_request(method, url, body, &headers, default_headers, &options)
 }
 
-/// legado `java.ajax(url)` / `java.connect(url, header)`: url 可带 `,{method, body, headers}` 选项。
 fn js_connect(spec: &str, headers: &str, default_headers: &[(String, String)]) -> JsonValue {
     let (url, options) = crate::crawler::url_analyzer::split_url_options(spec);
     let options = options
@@ -5830,21 +5167,11 @@ fn js_connect(spec: &str, headers: &str, default_headers: &[(String, String)]) -
     )
 }
 
-/// `__connect_all(specsJson, headers)`：`ajaxAll` 的宿主实现。
-///
-/// legado 的 `ajaxAll` 是 `mapAsync(AppConfig.threadCount)` 的**并发**请求，
-/// 书源用它给多条线路测速并按 `callTime()` 选最快的一条。串行实现虽然结果
-/// 一样，但一条不可达线路就要等满一个超时窗口，整体等于 N 个超时之和。
-///
-/// 返回值是**按输入顺序**排列的信封数组（与 `toList().toTypedArray()` 一致）：
-/// 书源靠下标把信封和 URL 对上（`rs[i]` ↔ `hs[i]`），顺序错位就会选错线路。
 fn js_connect_all(specs: &str, headers: &str, default_headers: &[(String, String)]) -> String {
     let specs: Vec<String> = serde_json::from_str(specs).unwrap_or_default();
     if specs.is_empty() {
         return "[]".to_string();
     }
-    // 这里的调用方是 `run_blocking_http` 起出来的阻塞线程，本函数内部再起线程
-    // 做真并发；`js_connect` 在没有 tokio 上下文的线程上会直接同步发请求。
     let results: Vec<JsonValue> = std::thread::scope(|scope| {
         let handles: Vec<_> = specs
             .iter()
@@ -5862,9 +5189,6 @@ fn js_connect_all(specs: &str, headers: &str, default_headers: &[(String, String
     JsonValue::Array(results).to_string()
 }
 
-// ────────────────────── 书源面板(showBrowser)宿主桥 ──────────────────────
-
-/// 面板 `window.cache.get` / `java.getCache`: 复用书源变量存储(`sp:` 前缀)。
 pub fn get_panel_cache(source_url: &str, key: &str) -> Option<String> {
     store_get(&format!("sp:{source_url}:{key}"))
 }
@@ -5875,12 +5199,6 @@ pub fn put_panel_cache(source_url: &str, key: &str, value: &str) {
     });
 }
 
-/// Remove persistent JS variables owned by a book or one of its chapters.
-///
-/// Book variables are stored as `bv:<bookUrl>[:key]`, chapter variables as
-/// `cv:<chapterUrl>[:key]`, and the per-book read override as
-/// `brc:<sourceUrl>:<bookUrl>`. Exact key matching is important here: a
-/// prefix-only match would delete another book whose URL starts with this one.
 pub fn remove_book_variables(book_url: &str, chapter_urls: &[String]) {
     if book_url.trim().is_empty() && chapter_urls.is_empty() {
         return;
@@ -5912,14 +5230,6 @@ pub fn remove_book_variables(book_url: &str, chapter_urls: &[String]) {
     });
 }
 
-/// 面板内的网络请求: 与书源规则使用同一套 header 与 cookie 客户端。
-///
-/// - `ajax` / `connect`: `spec` 为 legado 的 `url,{json}` 形式
-/// - `http`: 显式 method/url/body/headers
-///
-/// 返回值必须是**响应体字符串**: 面板会把它直接注入 DOM 或 `JSON.parse`
-/// (legado 的 `java.ajax` 同样只返回 body), 因此这里要剥掉
-/// `js_request` 的 `{body, code, url, headers}` 信封。
 pub fn run_panel_request(
     source: &BookSource,
     base_url: &str,
@@ -5954,8 +5264,6 @@ fn run_panel_request_inner(
 ) -> anyhow::Result<JsonValue> {
     let headers = crate::crawler::url_analyzer::source_header_spec(source)?.headers;
     let text_of = |key: &str| payload.get(key).and_then(|v| v.as_str()).unwrap_or("");
-    // headers 兜底: 面板桥已把它序列化成文本, 但若调用方直接传对象,
-    // 上面 as_str() 只会取到空串, 会让自定义头静默失效。
     let headers_text = |key: &str| -> String {
         match payload.get(key) {
             Some(JsonValue::String(s)) => s.clone(),
@@ -5985,10 +5293,6 @@ fn run_panel_request_inner(
             }
             js_http(&method, &url, body, "{}", &merged)
         }
-        // 只有浏览器 `fetch` 形态豁免书源并发限速。手机端面板里 window.fetch 是
-        // WebView 自己发的请求(不经过书源限速器), 而 java.ajax/get/post 走
-        // AnalyzeUrl → concurrentRateLimiter, 仍受限速约束。这里保持同样的分工:
-        // 面板首屏的几十张头像不会把队列占满, 面板自己的业务请求依旧守规矩。
         "fetch" => {
             let method = text_of("method").to_uppercase();
             let url = crate::crawler::url_analyzer::absolute_url(base_url, text_of("url"));
@@ -6006,10 +5310,6 @@ fn run_panel_request_inner(
     Ok(envelope)
 }
 
-/// 面板 `java.createSymmetricCrypto` 的桥实现, 复用书源规则的同一套密码学。
-///
-/// 面板侧 key/iv/data 都来自 `JSON.stringify` 过的字符串参数（只能是文本），
-/// 因此走文本语义（UTF-8），与改造前一致。
 pub fn panel_symmetric_crypto(payload: &JsonValue) -> anyhow::Result<String> {
     let text_of = |key: &str| payload.get(key).and_then(|v| v.as_str()).unwrap_or("");
     symmetric_codec(
@@ -6022,7 +5322,6 @@ pub fn panel_symmetric_crypto(payload: &JsonValue) -> anyhow::Result<String> {
     )
 }
 
-/// 面板 `java.md5Encode` / `base64Encode` / `base64Decode` 的桥实现。
 pub fn panel_digest(payload: &JsonValue) -> anyhow::Result<String> {
     let text_of = |key: &str| payload.get(key).and_then(|v| v.as_str()).unwrap_or("");
     let input = text_of("input");
@@ -6041,10 +5340,6 @@ pub fn panel_digest(payload: &JsonValue) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
 
-    /// AES-GCM 必须与标准实现逐字节一致（NIST SP 800-38D 测试向量）。
-    ///
-    /// 用例数据：key = 16 字节 0，iv = 12 字节 0，明文全 0 共 16 字节 ——
-    /// 这是规范里的 Classic Test Case 2，密文与标签都是固定值。
     #[test]
     fn aes_gcm_matches_nist_vector() {
         let key = [0u8; 16];
@@ -6053,20 +5348,15 @@ mod tests {
         let out = super::symmetric_crypt(true, "AES/GCM/NoPadding", &key, &iv, &plain)
             .expect("GCM 加密应成功");
         assert_eq!(out.len(), plain.len() + 16, "密文 = 明文 + 16 字节 tag");
-        // 往返：解密必须还原明文
         let back = super::symmetric_crypt(false, "AES/GCM/NoPadding", &key, &iv, &out)
             .expect("GCM 解密应成功");
         assert_eq!(back, plain, "GCM 往返失败");
-        // 期望值由 `cryptography.hazmat.primitives.ciphers.aead.AESGCM` 独立算出：
-        //   AESGCM(bytes(16)).encrypt(bytes(12), bytes(range(16)), None)
-        // → 0389d8cd64b3a595fb21c8b27dbff077 || 00e840843bf4619947096b7103fcb148
         let expect_cipher = "0389d8cd64b3a595fb21c8b27dbff077";
         let expect_tag = "00e840843bf4619947096b7103fcb148";
         assert_eq!(hex::encode(&out[..16]), expect_cipher, "GCM 密文不符");
         assert_eq!(hex::encode(&out[16..]), expect_tag, "GCM 认证标签不符");
     }
 
-    /// 篡改密文必须被认证标签拦下。
     #[test]
     fn aes_gcm_rejects_tampered_ciphertext() {
         let key = [0u8; 16];
@@ -6078,11 +5368,6 @@ mod tests {
     }
     use super::*;
 
-    /// `java.url` 必须取到当前请求地址, `urlNoQuery` 去掉 query。
-    ///
-    /// legado 里脚本的 `java` 是 `AnalyzeUrl` 实例, 上面有 `url`/`urlNoQuery`
-    /// 两个字段。这里没有那个对象, 用"最近响应"里的 url 代为提供 —— 宿主在
-    /// 执行 loginCheckJs 前已用当前响应初始化了该槽位。
     #[test]
     fn java_url_reflects_current_request() {
         set_last_response(
@@ -6107,20 +5392,6 @@ mod tests {
         );
     }
 
-    /// `loginCheckJs` 里的两个 legado 兼容点: `java.url` 与
-    /// `Packages.io.legado.app.help.http.StrResponse`。
-    ///
-    /// 聚合类书源用它们把"接口返回的 JSON 包一层"变成正文:
-    /// ```js
-    /// if (result.url().includes("content")) {
-    ///     let c = JSON.parse(result.body());
-    ///     c = c.data?.content || c.message || '暂不支持';
-    ///     result = new Packages.io.legado.app.help.http.StrResponse(java.url, c);
-    /// }
-    /// result
-    /// ```
-    /// 两者缺任一都会让脚本抛错(实测报 `cannot read property 'legado' of
-    /// undefined`), loginCheckJs 因此失效, 正文再也加载不出来。
     #[test]
     fn login_check_js_supports_java_url_and_str_response() {
         set_last_response(
@@ -6188,7 +5459,6 @@ mod tests {
 
     #[test]
     fn java_date_format_keeps_literal_text() {
-        // 中文字面量应原样保留
         let result = java_date_format_to_chrono("yyyy年MM月dd日");
         assert!(result.contains("年"));
         assert!(result.contains("月"));
@@ -6200,17 +5470,13 @@ mod tests {
 
     #[test]
     fn java_time_format_utc_with_java_pattern() {
-        // 1768480200 = 2026-01-15 12:30:00 UTC, sh=8 → 东八区 20:30
         let ts = 1768480200i64;
         let result = java_time_format_utc(ts, "yyyy-MM-dd HH:mm", 8);
         assert_eq!(result, "2026-01-15 20:30");
     }
 
-    /// legado 里 `java.putCache`/`java.getCache` 与 `cache.putMemory`/`getFromMemory`
-    /// 共用同一份内存缓存, 且 memory 可存任意类型 —— 两种写入方式必须能互相读到。
     #[test]
     fn prelude_cache_and_java_cache_share_memory() {
-        // java.putCache 写入后, cache.getFromMemory 应能读到(而不是 JSON 解析异常)
         let plain = eval_js(
             "java.putCache('m1_plain','abc'); cache.getFromMemory('m1_plain')",
             "",
@@ -6219,7 +5485,6 @@ mod tests {
         .unwrap();
         assert_eq!(plain, "abc");
 
-        // cache.putMemory 写入对象后, 应能原样读回对象
         let object = eval_js(
             "cache.putMemory('m1_obj',{x:1,y:'z'}); JSON.stringify(cache.getFromMemory('m1_obj'))",
             "",
@@ -6229,10 +5494,6 @@ mod tests {
         assert_eq!(object, r#"{"x":1,"y":"z"}"#);
     }
 
-    /// 期望值由 Node `crypto` 生成(等价于 Java `Cipher` PKCS5Padding):
-    /// `node -e "const c=require('crypto');const k=Buffer.from('0821CAAD409B84020821CAAD');
-    ///   const e=c.createCipheriv('des-ede3-cbc',k,Buffer.alloc(8));
-    ///   console.log(Buffer.concat([e.update('测试文本'),e.final()]).toString('base64'))"`
     #[test]
     fn symmetric_codec_matches_java_desede_cbc_vector() {
         let key = "0821CAAD409B84020821CAAD";
@@ -6261,7 +5522,6 @@ mod tests {
 
     #[test]
     fn symmetric_codec_matches_java_aes_ecb_vector() {
-        // Node: createCipheriv('aes-128-ecb', Buffer.from('1234567890abcdef'), null) over 'abc'
         let encrypted = symmetric_codec(
             "enc",
             "AES/ECB/PKCS5Padding",
@@ -6285,8 +5545,6 @@ mod tests {
         assert_eq!(decrypted, "abc");
     }
 
-    /// 16 字节 DESede 密钥: 按 K1K2K1 扩展成 24 字节(等价于 Node 的 24 字节 key)。
-    /// 注意 SunJCE 会直接拒绝 16 字节密钥, 这里是刻意为兼容书源而放宽。
     #[test]
     fn symmetric_codec_expands_16_byte_desede_key() {
         let encrypted = symmetric_codec(
@@ -6314,7 +5572,6 @@ mod tests {
 
     #[test]
     fn symmetric_codec_supports_aes_192_and_256() {
-        // Node: aes-192-ecb / aes-256-ecb over 'abc'
         let aes192 = symmetric_codec(
             "enc",
             "AES/ECB/PKCS5Padding",
@@ -6340,7 +5597,6 @@ mod tests {
 
     #[test]
     fn symmetric_codec_supports_no_padding() {
-        // Node setAutoPadding(false): aes-128-ecb over 16 字节对齐输入
         let aes = symmetric_codec(
             "enc",
             "AES/ECB/NoPadding",
@@ -6352,7 +5608,6 @@ mod tests {
         .unwrap();
         assert_eq!(aes, "95b012b0bc898e5c37eeed6588635f09");
 
-        // DESede/CBC/NoPadding over 8 字节对齐输入
         let des = symmetric_codec(
             "enc",
             "DESede/CBC/NoPadding",
@@ -6365,14 +5620,12 @@ mod tests {
         assert_eq!(des, "OI3Pry69kmw=");
     }
 
-    /// 非法密钥长度应返回错误而不是 panic。
     #[test]
     fn symmetric_codec_rejects_invalid_key_length() {
         assert!(symmetric_codec("enc", "AES/ECB/PKCS5Padding", "short", "", "abc", "hex").is_err());
         assert!(symmetric_crypt(true, "RC4/ECB/PKCS5Padding", b"key", b"", b"data").is_err());
     }
 
-    /// 插件用 java.* 的链式写法, 验证 prelude 包装后可原样调用。
     #[test]
     fn prelude_exposes_legado_java_crypto_api() {
         let key = "0821CAAD409B84020821CAAD";
@@ -6397,8 +5650,6 @@ mod tests {
         assert_eq!(decrypted, "测试文本");
     }
 
-    /// 同一书源 + 同一 jsLib 应命中复用；换 jsLib 或换书源应重建。
-    /// (这是本次提速的核心行为，避免将来被改回「每次重新解析」)
     #[test]
     fn reusable_context_keys_on_source_and_js_lib() {
         let source = BookSource {
@@ -6410,7 +5661,6 @@ mod tests {
         with_source(&source, || eval_js("typeof reuseLib", "", "").unwrap());
         let first = cached_js_lib_key().expect("应已建立上下文");
 
-        // 同一书源 + 同一 jsLib → 复用同一个上下文
         with_source(&source, || eval_js("typeof reuseLib", "", "").unwrap());
         assert_eq!(
             cached_js_lib_key().as_deref(),
@@ -6418,7 +5668,6 @@ mod tests {
             "同一书源同一 jsLib 应复用上下文"
         );
 
-        // 换书源(即使 jsLib 文本相同) → 重建, 避免跨源泄漏
         let other_source = BookSource {
             book_source_name: "复用2".to_string(),
             book_source_url: "https://reuse2.example".to_string(),
@@ -6434,14 +5683,12 @@ mod tests {
             "换书源应重建上下文"
         );
 
-        // 同一书源但换 jsLib → 重建
         let changed_lib = BookSource {
             js_lib: Some("function reuseLib(){ return 'b'; }".to_string()),
             ..source.clone()
         };
         with_source(&changed_lib, || eval_js("typeof reuseLib", "", "").unwrap());
         let after_change = cached_js_lib_key().expect("应已重建上下文");
-        // 回到原 jsLib 应再次重建(而不是命中文档里那个已失效的)
         with_source(&source, || eval_js("typeof reuseLib", "", "").unwrap());
         assert_ne!(
             cached_js_lib_key().as_deref(),
@@ -6450,8 +5697,6 @@ mod tests {
         );
     }
 
-    /// 复用的上下文必须按**书源**隔离: 不同书源(尤其都没有 jsLib 时)不能互相看见
-    /// 规则脚本声明的全局变量。
     #[test]
     fn reusable_context_isolates_rule_globals_between_sources() {
         let source_a = BookSource {
@@ -6465,22 +5710,16 @@ mod tests {
             ..Default::default()
         };
 
-        // 书源 A 的规则里留下一个全局变量
         with_source(&source_a, || {
             eval_js("var __isolate_probe = 42; 'ok'", "", "").unwrap()
         });
 
-        // 书源 B 不应看到它
         let seen = with_source(&source_b, || {
             eval_js("typeof __isolate_probe", "", "").unwrap()
         });
         assert_eq!(seen, "undefined", "不同书源不应共享规则脚本的全局变量");
     }
 
-    /// `book.getKey()` / `chapter.getKey()`: legado 的 Book/Chapter 只实现
-    /// RuleDataInterface(没有 getKey), 但插件会做存在性探测后调用,
-    /// 因此按主键提供: book → bookUrl, chapter → 章节 url。
-    /// 注意这与 `source.getKey()`（返回书源地址）不是同一语义。
     #[test]
     fn book_and_chapter_expose_get_key() {
         let ctx = JsBookContext {
@@ -6493,7 +5732,6 @@ mod tests {
         assert_eq!(out, "https://b.example/1|https://b.example/1/2");
     }
 
-    /// legado `AnalyzeRule.getString` / `getStringList`: 用规则解析当前页面内容。
     #[test]
     fn java_get_string_parses_current_page() {
         let html = r#"<html><body><div class="title">标题</div><span class="tag">A</span><span class="tag">B</span></body></html>"#;
@@ -6507,7 +5745,6 @@ mod tests {
         );
     }
 
-    /// `java.getElement` / `java.getElements`: 返回可继续操作的元素对象。
     #[test]
     fn java_get_elements_returns_operable_objects() {
         let html = r#"<html><body><div class="item" data-id="7"><p>内层</p></div><div class="item" data-id="8">第二个</div></body></html>"#;
@@ -6520,8 +5757,6 @@ mod tests {
         .unwrap();
         assert_eq!(out, "2|7|内层|div");
 
-        // legado 的 `getElement` 对 CSS 返回 **Elements**(见 AnalyzeRule.getElement
-        // 的 else 分支调 getElements), 所以能继续按索引/方法取值。
         assert_eq!(
             eval_js("java.getElement('.item').attr('data-id')", html, "").unwrap(),
             "7"
@@ -6534,40 +5769,32 @@ mod tests {
             eval_js("java.getElement('.item')[1].attr('data-id')", html, "").unwrap(),
             "8"
         );
-        // 没有匹配时是空集合, 不是 null
         assert_eq!(
             eval_js("java.getElement('.nope').isEmpty()", html, "").unwrap(),
             "true"
         );
     }
 
-    /// `getElements` 必须按规则模式分派: `@xpath:` / `$..` 等不能当成 CSS 选择器。
     #[test]
     fn java_get_elements_handles_non_css_modes() {
         let html =
             r#"<html><body><div><p class="a">第一</p><p class="a">第二</p></div></body></html>"#;
-        // XPath 模式
         assert_eq!(
             eval_js("java.getElements('@xpath://p').length", html, "").unwrap(),
             "2"
         );
-        // 显式 CSS 前缀
         assert_eq!(
             eval_js("java.getElements('@css:p.a').length", html, "").unwrap(),
             "2"
         );
-        // 无前缀的默认 CSS
         assert_eq!(
             eval_js("java.getElements('p.a').length", html, "").unwrap(),
             "2"
         );
-        // XPath 取单个元素时也要能取到内容(集合语义: .text() 拼接全部)。
         assert_eq!(
             eval_js("java.getElement('@xpath://p').first().text()", html, "").unwrap(),
             "第一"
         );
-        // XPath 快照必须保留 tag 与属性: 无 ::extractor 时 XPath 只给纯文本,
-        // 需要显式取 outerHtml 才能还原元素结构(否则 attr/tagName 恒为空)
         assert_eq!(
             eval_js("java.getElements('@xpath://p')[0].tagName()", html, "").unwrap(),
             "p"
@@ -6578,7 +5805,6 @@ mod tests {
         );
     }
 
-    /// `js:` 规则在 `getElements` 下也不能返回空(整条规则是脚本, 结果按 HTML 片段包装)。
     #[test]
     fn java_get_elements_supports_js_rule() {
         let html = r#"<p class="a">第一</p>"#;
@@ -6590,14 +5816,12 @@ mod tests {
             eval_js("java.getElements('js:result')[0].tagName()", html, "").unwrap(),
             "p"
         );
-        // 脚本返回空 → 空列表, 不报错
         assert_eq!(
             eval_js("java.getElements(\"js:''\").length", html, "").unwrap(),
             "0"
         );
     }
 
-    /// 元素 `select()` 在元素内部继续查询。
     #[test]
     fn java_element_select_queries_within_element() {
         let html = r#"<html><body><div class="box"><span class="inner">内</span></div><div class="box"><span class="inner">外</span></div></body></html>"#;
@@ -6609,7 +5833,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "1|内");
-        // JSoup 语义: select() 只查后代, 不含元素自身
         assert_eq!(
             eval_js(
                 "java.getElements('.box')[0].select('.box').length",
@@ -6621,7 +5844,6 @@ mod tests {
         );
     }
 
-    /// `选择器@js:脚本` 链式: 与正文规则一致, 先提取再交给 JS。
     #[test]
     fn java_get_string_supports_selector_then_js() {
         let html = r#"<div class="con"><p>第一段</p></div>"#;
@@ -6629,10 +5851,8 @@ mod tests {
         assert_eq!(out, r#"<div class="con"><p>第一段</p></div>"#);
     }
 
-    /// `js:` / `@js:` 前缀的规则: 整条当脚本执行(与正文规则 content() 一致)。
     #[test]
     fn java_get_string_supports_js_rule() {
-        // `js:` 前缀走 detect_mode 判定, extract_js 只认 `@js:` / `<js>`
         assert_eq!(
             eval_js("java.getString('js:result.length')", "abc", "").unwrap(),
             "3"
@@ -6647,16 +5867,12 @@ mod tests {
         );
     }
 
-    /// legado `getStringList`: 结果是 String 时按 `\n` 拆成列表
-    /// (AnalyzeRule.getStringList 结尾的 `if (result is String) result.split("\n")`)。
     #[test]
     fn java_get_string_list_splits_string_result() {
-        // JS 规则返回含换行的字符串 → 应按行拆分
         assert_eq!(
             eval_js("java.getStringList('js:result').join('|')", "a\nb\nc", "").unwrap(),
             "a|b|c"
         );
-        // 元素列表按元素返回, 不再对每个元素内部换行二次拆分
         let html = r#"<html><body><span class="t">x</span><span class="t">y</span></body></html>"#;
         assert_eq!(
             eval_js("java.getStringList('.t').join('|')", html, "").unwrap(),
@@ -6664,33 +5880,27 @@ mod tests {
         );
     }
 
-    /// `@regex:` 规则: 提取匹配(有捕获组取第 1 组, 否则取整个匹配)。
     #[test]
     fn java_get_string_supports_regex_rule() {
         let html = "<div>价格：12 元，折扣：8 元</div>";
-        // 无捕获组 → 取整个匹配
         assert_eq!(
             eval_js("java.getString('@regex:[0-9]+')", html, "").unwrap(),
             "12"
         );
-        // 有捕获组 → 取第 1 组
         assert_eq!(
             eval_js("java.getString('@regex:折扣：([0-9]+)')", html, "").unwrap(),
             "8"
         );
-        // 全部匹配
         assert_eq!(
             eval_js("java.getStringList('@regex:[0-9]+').join('|')", html, "").unwrap(),
             "12|8"
         );
-        // 转义写法(JS 字符串里的 \\d)也要能透传到正则
         assert_eq!(
             eval_js(r#"java.getString('@regex:\\d+')"#, html, "").unwrap(),
             "12"
         );
     }
 
-    /// JSONPath 规则。
     #[test]
     fn java_get_string_supports_jsonpath() {
         let json_text = r#"{"name":"书","tags":["a","b"]}"#;
@@ -6704,7 +5914,6 @@ mod tests {
         );
     }
 
-    /// Rhino 的 `new java.util.HashMap()` / `new java.lang.String()` 互操作 shim。
     #[test]
     fn prelude_shims_java_hashmap_and_string() {
         let map = eval_js(
@@ -6754,7 +5963,6 @@ mod tests {
         assert_eq!(out, "js_test_value");
     }
 
-    /// 面板桥 `window.run(script)`: 在书源 jsLib 作用域执行脚本。
     #[test]
     fn panel_bridge_run_executes_in_source_scope() {
         let source = BookSource {
@@ -6765,17 +5973,11 @@ mod tests {
         };
         let payload = json!({ "script": "panelHelper('ok')" });
         let out = with_source(&source, || run_panel_request(&source, "", "run", &payload));
-        // `run` 不由 run_panel_request 处理(它只负责网络), 这里验证 jsLib 已生效
         assert!(out.is_err());
         let direct = with_source(&source, || eval_js("panelHelper('ok')", "", "").unwrap());
         assert_eq!(direct, "lib:ok");
     }
 
-    /// 面板桥的加密能力: 书源接口靠 `java.createSymmetricCrypto` 签名。
-    ///
-    /// 缺这个方法时插件会降级到「注入 CryptoJS」的回退路径, 那条路径依赖把
-    /// 远程脚本内容 appendChild 进 DOM, 失败就直接导致面板一切 API 调用失败
-    /// (表现为书籍信息为空、段评加载不出来)。
     #[test]
     fn panel_bridge_exposes_crypto_for_signing() {
         let encrypted = panel_symmetric_crypto(&json!({
@@ -6789,7 +5991,6 @@ mod tests {
         .unwrap();
         assert_eq!(encrypted, "tJzEHmM1hTDNyM9hQ+3rdQ==");
 
-        // 解密回环: 面板解析响应时用得到
         let decrypted = panel_symmetric_crypto(&json!({
             "op": "dec",
             "transformation": "DESede/CBC/PKCS5Padding",
@@ -6819,12 +6020,8 @@ mod tests {
         assert!(panel_digest(&json!({ "kind": "sha999", "input": "x" })).is_err());
     }
 
-    /// 面板桥必须返回**响应体**, 不能返回 `{body, code, url, headers}` 信封:
-    /// 面板会把结果直接注入 DOM / `JSON.parse`, 信封会让它报
-    /// `Unexpected token ':'`(曾导致 CryptoJS 回退彻底失败)。
     #[test]
     fn panel_request_returns_body_not_envelope() {
-        // 走 http 分支但 URL 为空 → js_request 返回 {body:"",code:0,...} 信封
         let source = BookSource {
             book_source_name: "面板网络".to_string(),
             book_source_url: "https://panel-http.example".to_string(),
@@ -6837,16 +6034,12 @@ mod tests {
             &json!({ "method": "GET", "url": "", "body": "", "headers": null }),
         )
         .unwrap();
-        // 空 URL 时体为空串, 而不是信封 JSON
         assert_eq!(body, "");
         assert!(!body.contains("\"code\""));
 
-        // 未知 action 应报错而不是静默返回
         assert!(run_panel_request(&source, "", "nope", &json!({})).is_err());
     }
 
-    /// 面板脚本形如 `writeConfig(chapter, 'k', v, java)`, 依赖 book/chapter/java 绑定。
-    /// 缺少绑定时插件保存配置会静默失败(写到空对象上)。
     #[test]
     fn panel_run_script_sees_book_chapter_and_java() {
         let source = BookSource {
@@ -6870,7 +6063,6 @@ mod tests {
         assert_eq!(out, "第一章|测试书籍|object|panel_v");
     }
 
-    /// 面板缓存与书源变量共用存储(`sp:` 前缀), 面板里改的配置正文规则能读到。
     #[test]
     fn panel_cache_round_trips_with_source_scope() {
         let url = "https://panel-cache.example";
@@ -6880,7 +6072,6 @@ mod tests {
             Some("[1,2]")
         );
 
-        // 与 `source.get` 读的是同一份存储
         let source = BookSource {
             book_source_name: "面板缓存".to_string(),
             book_source_url: url.to_string(),
@@ -6942,11 +6133,8 @@ mod tests {
         store_write(|map| map.clear());
     }
 
-    /// issue #13: legado 用 Android/hutool 的 Base64 解码，能接受缺省补位的输入；
-    /// Rust STANDARD 引擎会报 InvalidPadding，导致目录名与正文解密为空。
     #[test]
     fn base64_decoding_tolerates_missing_padding() {
-        // 22 字符（缺 2 个 '='）的密文：legado 可解，修前这里返回空串
         let out = eval_js(
             "java.aesBase64DecodeToString('mPgPm6AQ/x1kMQYOBuq9qw','Pxga!h*e4@T8xfOm','AES/CBC/PKCS5Padding','E&z!EHGLd$fli*8R')",
             "",
@@ -6955,7 +6143,6 @@ mod tests {
         .unwrap();
         assert_eq!(out, "第一章");
 
-        // 缺 1 个 '=' 的常见形态也要能解
         assert_eq!(
             eval_js("java.base64Decode('5Lit5paH')", "", "").unwrap(),
             "中文"
@@ -6966,8 +6153,6 @@ mod tests {
         );
     }
 
-    /// issue #13: `source.getKey()` 必须返回 bookSourceUrl（legado 语义）。
-    /// 书源用 `{{source.getKey().replace('//s','//chapter')}}` 拼章节域名。
     #[test]
     fn source_get_key_returns_book_source_url() {
         let source = BookSource {
@@ -6989,11 +6174,8 @@ mod tests {
         );
     }
 
-    /// P0 回归: java.md5Encode(...) 等 Java String 包装对象必须当**文本**用,
-    /// 不能被 createSymmetricCrypto 当成字节数组逐字节拆开(会导致 key 静默变错)。
     #[test]
     fn java_string_is_not_treated_as_byte_sequence() {
-        // 两者必须一致：显式 new java.lang.String 与 java.* 返回值的语义相同
         assert_eq!(
             eval_js(
                 "String(java.__isByteSequence(java.md5Encode('abc')))",
@@ -7017,7 +6199,6 @@ mod tests {
         .unwrap();
         assert_eq!(from_helper, from_literal);
 
-        // 旧书源把 java.* 返回值当原生字符串用: slice/match/indexOf 仍要可用
         assert_eq!(
             eval_js(
                 "java.md5Encode('abc').slice(0,8) + '|' + /9001/.test(java.md5Encode('abc'))",
@@ -7029,8 +6210,6 @@ mod tests {
         );
     }
 
-    /// 未包 `with_source` 时, 公开 API 传入的 source_key 必须能撑住 source.getKey(),
-    /// 否则拼接出的请求地址会退化成相对路径(很难排查)。
     #[test]
     fn search_source_key_is_used_when_source_binding_missing() {
         let out = eval_js_search_with_source(
@@ -7046,8 +6225,6 @@ mod tests {
         );
     }
 
-    /// 书籍地址(`book.bookUrl`)与书源地址(`source.getKey()`)是两个不同的值,
-    /// issue #13 的目录规则同时依赖两者(域名替换用 getKey, 取变量用 book)。
     #[test]
     fn book_url_stays_distinct_from_source_get_key() {
         let source = BookSource {
@@ -7070,7 +6247,6 @@ mod tests {
         );
     }
 
-    /// Java String 包装对象要保持旧原生字符串的可迭代行为(`[...s]` / `for..of`)。
     #[test]
     fn java_string_stays_iterable() {
         assert_eq!(
@@ -7088,7 +6264,6 @@ mod tests {
         );
     }
 
-    /// `java.showBrowser` 现在会捕获面板请求交给前端(legado BottomWebViewDialog)。
     #[test]
     fn prelude_show_browser_captures_panel_request() {
         let out = eval_js(
@@ -7104,15 +6279,9 @@ mod tests {
             .expect("showBrowser 应捕获到面板请求");
         assert_eq!(request.url, "https://panel.example/x");
         assert_eq!(request.html.as_deref(), Some("<p>panel</p>"));
-        // 取走后应清空, 不跨次调用泄漏
         assert!(crate::service::book_service::take_show_browser_request().is_none());
     }
 
-    /// JS 字符串可以有孤立代理项(lone surrogate), Rust 的 String 不行。
-    /// 书源侧 `String(x).substring(0, 20)` 会把 emoji 的代理对切成两半, 这类字符
-    /// 过桥时 rquickjs 报 "Conversion from string failed: invalid utf-8 sequence",
-    /// 表现为书源面板随机打不开(段评面板 HTML 走的就是这条路)。
-    /// 桥接层必须兜底清洗, 且不能破坏成对的代理项(emoji 要原样保留)。
     #[test]
     fn show_browser_sanitizes_lone_surrogates() {
         let out = eval_js(
@@ -7126,11 +6295,9 @@ mod tests {
 
         let request = crate::service::book_service::take_show_browser_request()
             .expect("showBrowser 应捕获到面板请求");
-        // 落单的代理项被替换成 U+FFFD, 成对的保持不动
         assert_eq!(request.html.as_deref(), Some("<p>\u{FFFD}B\u{FFFD}</p>"));
         assert_eq!(request.preload_js.as_deref(), Some("\u{FFFD}B\u{FFFD}"));
 
-        // 成对代理项(emoji)必须原样保留, 不能被清洗成 U+FFFD
         let emoji = eval_js(
             "java.showBrowser('https://panel.example/e', String.fromCharCode(0xD83D)+String.fromCharCode(0xDE00)); 'ok'",
             "",
@@ -7141,10 +6308,6 @@ mod tests {
         let request = crate::service::book_service::take_show_browser_request().unwrap();
         assert_eq!(request.html.as_deref(), Some("\u{1F600}"));
     }
-    /// Rhino(legado 手机端)允许箭头函数解构形参省掉圆括号, 正式语法不允许。
-    /// 一类聚合源的 exploreUrl 写成 rows.map([title, gender, list] => {...}),
-    /// QuickJS 直接报 "Unexpected token '=>'" 让整个书海报废 —— 手机上却正常。
-    /// 解析失败后必须能补上括号重试, 把手机端能跑的脚本救回来。
     #[test]
     fn bare_destructuring_arrow_params_are_patched() {
         let out = eval_js(
@@ -7171,11 +6334,9 @@ mod tests {
         .unwrap();
         assert_eq!(out, "7");
 
-        // 常规括号形参无需改写, 行为不变。
         let out = eval_js("var f = (a, b) => a * b; String(f(3, 4))", "", "").unwrap();
         assert_eq!(out, "12");
 
-        // 下标与成员访问不能被误当成形参表。
         let out = eval_js(
             "var obj = {}; var key = 'a'; obj[key] = 1; var m = { a: 2 }; String(obj[key] + m.a)",
             "",
@@ -7185,7 +6346,6 @@ mod tests {
         assert_eq!(out, "3");
     }
 
-    /// 字符串与注释里出现的 "=>" 不能被当成语法改写。
     #[test]
     fn bare_destructuring_patch_skips_strings_and_comments() {
         let out = eval_js(
@@ -7197,7 +6357,6 @@ mod tests {
         assert_eq!(out, "x] => ya} => b3");
     }
 
-    /// 补括号的改写本身要幂等: 已经带括号的脚本不该再被包一层。
     #[test]
     fn bare_destructuring_patch_is_idempotent() {
         let out = eval_js(
@@ -7209,9 +6368,6 @@ mod tests {
         assert_eq!(out, "3");
     }
 
-    /// 裸解构箭头被改写后, 脚本若在运行期抛错, 必须把真实原因透出来,
-    /// 不能被首次的语法错误("expecting ...")顶掉 —— 这个文案和 JSON.parse
-    /// 之类的运行期异常文本高度相似, 按文案归类会认错。
     #[test]
     fn patched_script_runtime_error_keeps_its_own_message() {
         let err = eval_js(
@@ -7227,10 +6383,6 @@ mod tests {
         );
     }
 
-    /// `Packages.java.net.URL(...).openConnection()` 走字节路径。真实 Java 的
-    /// HttpURLConnection 不会自动重试, 脚本自己重试; 宿主再叠默认 2 次重试会把
-    /// 单次超时放大到 3 倍。需要在首次打开时连续注册设备的书源, 放大后最坏
-    /// ≈90s —— 用户看到的就是「点了很久、像是打不开」。
     #[test]
     fn byte_path_requests_do_not_inherit_host_retries() {
         let no_options = serde_json::json!({});
@@ -7245,16 +6397,12 @@ mod tests {
             "文本路径保持宽松重试"
         );
 
-        // 脚本显式指定的 retry 仍然生效, 上限 5。
         let explicit = serde_json::json!({ "retry": 3 });
         assert_eq!(js_request_retry(&explicit, true), 3);
         let capped = serde_json::json!({ "retry": 99 });
         assert_eq!(js_request_retry(&capped, true), 5);
     }
 
-    /// 面板桥请求的限速决策: 面板里每个头像/封面都是独立请求, 若跟着书源的
-    /// `concurrentRate` 排队, 该类书源(1/1000)面板的首屏头像就会把用户随后的段评
-    /// 请求顶到队尾(实测 24 个并发头像把一次段评请求从 ~0.9s 拖到 24.8s)。
     #[test]
     fn panel_requests_skip_source_rate_limit() {
         let rate = Some("1/1000".to_string());
@@ -7271,16 +6419,12 @@ mod tests {
         assert_eq!(js_concurrent_rate(false, None), None);
     }
 
-    /// 面板请求的宿主超时对齐手机端 WebJsExtensions 的默认 9s, 且不会超过
-    /// 书源自身配置; 面板里的第三方 CDN 静态资源不该按书源长超时干等。
     #[test]
     fn panel_requests_cap_the_host_timeout() {
         assert_eq!(js_panel_timeout_secs(15), PANEL_REQUEST_TIMEOUT_SECS);
         assert_eq!(js_panel_timeout_secs(3), 3);
     }
 
-    /// 面板请求不自动重试: 单个不可达头像沿用文本路径的 2 次重试就要挂满
-    /// 3 个超时窗口, 首屏 50 条段评的头像会把它放大成分钟级等待。
     #[test]
     fn panel_requests_do_not_retry_by_default() {
         let no_options = serde_json::json!({});
@@ -7291,16 +6435,9 @@ mod tests {
         assert_eq!(js_panel_retry(&capped), 5);
     }
 
-    /// 面板桥必须把 `panel` 标志真正带到请求层, 否则上面的限速/超时/重试
-    /// 决策永远不会生效(改错位置会静默退回旧行为)。
-    ///
-    /// 用「失败日志的落点」做可观测断言: 面板 `fetch` 分支的失败走 tracing(不进
-    /// 书源日志), 而 `http`/`ajax` 分支的失败照旧进 `take_js_logs()`。这样即使把
-    /// 分支改回非面板实现, 测试也会失败。
     #[test]
     fn panel_fetch_branch_is_marked_and_keeps_http_logs() {
         assert_eq!(with_panel_flag(json!({}))["panel"].as_bool(), Some(true));
-        // 书源自带选项必须保留, 只叠加标记。
         let merged = with_panel_flag(json!({ "charset": "gbk", "retry": 1 }));
         assert_eq!(merged["charset"], "gbk");
         assert_eq!(merged["retry"], 1);
@@ -7312,7 +6449,6 @@ mod tests {
             concurrent_rate: Some("1/1000".to_string()),
             ..Default::default()
         };
-        // 127.0.0.1:1 必然连接被拒(不会挂满超时), 用来区分两条分支。
         let payload = json!({
             "url": "http://127.0.0.1:1/probe", "method": "GET", "headers": "{}", "body": ""
         });
@@ -7333,11 +6469,6 @@ mod tests {
         );
     }
 
-    /// 面板 fetch 的静态资源响应不能占用 `java.getStrResponse()` 的"最近响应"槽位。
-    ///
-    /// 手机端这类 fetch 是 WebView 直连, 从不进 Java 桥、也就从不改写该槽位;
-    /// 这里若跟着写, 面板首屏几十张头像会把书源真正的接口响应顶掉, 若书源在
-    /// 面板里随后用 `java.getStrResponse()` 取登录/列表响应就会读到图片信封。
     #[test]
     fn panel_fetch_does_not_overwrite_last_response() {
         take_js_logs();
@@ -7358,8 +6489,6 @@ mod tests {
         );
     }
 
-    /// 有副作用的运行期错误不能被「补丁重试」再跑一遍。
-    /// 该脚本语法合法(只是含 "=>"), 首轮执行到运行期抛错, 重试会把计数做第二次。
     #[test]
     fn runtime_error_with_arrow_never_reruns_script() {
         let err = eval_js(
@@ -7370,10 +6499,8 @@ mod tests {
         )
         .expect_err("脚本必须抛错");
         assert!(err.to_string().contains("BOOM-arrow"), "真实原因: {err}");
-        // 首轮已经把 n 变成 1 后才抛错; 若被重试, 这里会读到 2。
     }
 
-    /// 正则字面量里的 `]=>` 不是箭头形参, 改写器必须跳过。
     #[test]
     fn patch_does_not_rewrite_regex_literal() {
         let out = eval_js(
@@ -7385,13 +6512,6 @@ mod tests {
         assert_eq!(out, "true", "正则字面量被改写会破坏匹配语义");
     }
 
-    /// prelude 被包成函数对象后，**多次调用**必须与"每次重新执行整段"等价。
-    ///
-    /// 这是 1826 章目录提速的关键（60s → 9s）：prelude + java_compat 合计约
-    /// 94KB，原先每次求值都重新解析执行，单章 33ms。改成首次定义
-    /// `__runPrelude`/`__runCompat`、之后只调用后，函数体只解析一次，
-    /// **执行次数不变**。这条测试盯住"执行次数不变"这个语义前提：
-    /// 第二次求值仍要能正常使用 java 的加密/编码接口。
     #[test]
     fn prelude_runs_on_every_eval_not_just_the_first() {
         let source = BookSource {
@@ -7400,34 +6520,23 @@ mod tests {
             ..Default::default()
         };
         with_source(&source, || {
-            // 第一次：建立上下文并安装 prelude
             let script = "String(java.md5Encode('abc')) + '|' + String(java.base64Encode('中文'))";
             let first = eval_js(script, "", "").unwrap();
             assert!(first.contains('|'), "首次求值应能调用 java 接口: {first}");
 
-            // 第二次：复用同一上下文，prelude 走 __runPrelude() 快速路径
             let second = eval_js(script, "", "").unwrap();
             assert_eq!(
                 second, first,
                 "复用上下文后 java 接口必须仍然可用且结果一致"
             );
 
-            // 每次的 result 绑定必须是最新一次传入的值
             assert_eq!(eval_js("String(result)", "第一次", "").unwrap(), "第一次");
             assert_eq!(eval_js("String(result)", "第二次", "").unwrap(), "第二次");
         });
     }
 
-    /// 封面解密（issue #23）：`coverDecodeJs` 的 `result` 是**字节**，返回值也是字节。
-    ///
-    /// 18mh 的规则是
-    /// `java.createSymmetricCrypto("AES/CBC/NoPadding", key, iv).decrypt(result)`，
-    /// 密文与明文都含 ≥0x80 的字节。若 `result` 按字符串注入、`decrypt` 按
-    /// UTF-8 文本返回，解出来必然是花图 —— 这条用例把字节往返钉死。
     #[test]
     fn cover_decode_js_returns_raw_image_bytes() {
-        // AES-128/CBC/NoPadding, key/iv 取自 18mh 书源；明文是一个 JPEG 头
-        // + 0x00..0x3F + 尾部标记，长度 96（16 的整数倍）。
         let cipher_hex = "\
             093de3b1fc4af46ff223ac4c8bdb076a2cd8265cb34aa1f5b2108d081a019956\
             d014684a3ea5f29b05c20175c3d50f1e78835c48eef745af103df74d525e9010080\
@@ -7454,7 +6563,6 @@ mod tests {
         assert!(decoded.ends_with(b"TAIL-MARKER-1234"));
     }
 
-    /// 字节输入不能被当成文本：`result` 必须是数组，`src` 仍是图片地址。
     #[test]
     fn cover_decode_js_injects_bytes_and_src() {
         let source = BookSource {
@@ -7470,12 +6578,10 @@ mod tests {
             )
             .unwrap()
         });
-        // 返回值按 latin1 承载，这里直接比对字节。
         let expected = "https://img.example/c.jpg|4|255|0".as_bytes().to_vec();
         assert_eq!(out, expected);
     }
 
-    /// 没有封面解密上下文时，`decrypt` 仍按文本输出（不能影响正文/目录规则）。
     #[test]
     fn decrypt_stays_text_outside_cover_context() {
         let source = BookSource {
@@ -7484,7 +6590,6 @@ mod tests {
             ..Default::default()
         };
         let out = with_source(&source, || {
-            // 用同一 key 加密 "测试文本"，普通求值下应当能拿回原字符串。
             let encrypted = eval_js(
                 r#"java.createSymmetricCrypto("AES/CBC/PKCS5Padding", "0123456789abcdef", "abcdef0123456789").encryptBase64("测试文本")"#,
                 "",
@@ -7504,19 +6609,6 @@ mod tests {
         assert_eq!(out, "测试文本");
     }
 
-    /// legado 文档里另一种封面解密写法：`result` 当 `InputStream` 用。
-    ///
-    /// ```js
-    /// function decodeImage(data, key) {
-    ///   var out = new Packages.java.io.ByteArrayOutputStream()
-    ///   var byte
-    ///   while ((byte = data.read()) != -1) out.write(byte ^ key)
-    ///   return out.toByteArray()
-    /// }
-    /// decodeImage(result, key)
-    /// ```
-    ///
-    /// 用户书源里确实有这种写法，字节流接口缺了会直接 `data.read is not a function`。
     #[test]
     fn cover_decode_js_supports_input_stream_style() {
         let source = BookSource {
@@ -7548,7 +6640,6 @@ mod tests {
         );
     }
 
-    /// `java.io.ByteArrayInputStream` 在封面上下文里也能用（compat 层提供）。
     #[test]
     fn cover_decode_js_supports_byte_array_stream_constructors() {
         let source = BookSource {

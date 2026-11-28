@@ -22,29 +22,18 @@ pub struct RequestSpec {
     pub method: HttpMethod,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
-    /// 原始字节请求体。`java.net.URL(...).openConnection()` 这类 Java 互操作脚本
-    /// 会发送未按字符集重编码的二进制包(如 gzip 注册包)。设置后优先于 `body`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_bytes: Option<Vec<u8>>,
     pub retry: usize,
     pub response_type: Option<String>,
     pub charset: Option<String>,
     pub proxy: Option<String>,
-    /// 单次尝试的覆盖超时。`None` 时沿用 client 自身的超时(书源默认 15s)。
-    /// 面板里的浏览器 `fetch`(头像/封面等第三方静态资源)用它压到 9s, 免得
-    /// 一个连不通的 CDN 一直挂着; 因为是 per-request 覆盖, 连接池仍然复用。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration>,
     pub server_id: Option<i64>,
     pub web_view: bool,
     pub web_js: Option<String>,
     pub web_view_delay_time: u64,
-    /// 是否跟随 3xx。默认 `true`。
-    ///
-    /// `java.get` / `java.post` / `java.head` 传 `false`（对应 legado 的
-    /// `Jsoup.connect(...).followRedirects(false)`），书源靠读 302 的 `Location`
-    /// 做两步搜索（先换 searchid 再拼结果地址）。跟随关闭时 fetcher 不动响应，
-    /// `Location` 原样交给脚本。
     #[serde(default = "default_true")]
     pub follow_redirects: bool,
 }
@@ -53,11 +42,6 @@ fn default_true() -> bool {
     true
 }
 
-/// reqwest 的「跳转次数超限」错误。
-///
-/// 只能靠 `source()` 链判断：这种情况的 `ErrorKind` 是 `Redirect`，但
-/// `Display` / `{:#}` 都只打印 "error following redirect for url (...)"，
-/// 真正的 "too many redirects" 在最内层的 `source()` 上。
 fn is_too_many_redirects(err: &reqwest::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
     while let Some(inner) = source {
@@ -96,8 +80,6 @@ pub struct FetchResponse {
     pub url: String,
     pub status: u16,
     pub body: String,
-    /// 未经字符集解码的原始响应字节。字节级互操作脚本(`java.net.URL`)用它按
-    /// 原始字节解读响应(gzip / 二进制协议),普通文本请求不使用。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raw_body: Vec<u8>,
     pub content_type: Option<String>,
@@ -111,14 +93,11 @@ pub struct StrResponse {
     pub body: String,
     pub url: String,
     pub code: u16,
-    /// legado 的 `headers` 是 Map 语义, 书源脚本 `JSON.stringify(result.headers)`
-    /// 会产出对象(`{"k":"v"}`), 而 Rust 侧内部表示是 `[[k,v],...]`。两种都收。
     #[serde(deserialize_with = "lenient_headers")]
     pub headers: Vec<(String, String)>,
     pub is_successful: bool,
 }
 
-/// 接受 `[[k,v],...]`、`{"k":"v"}` 与 null 三种形态。
 fn lenient_headers<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -153,9 +132,6 @@ pub async fn fetch(client: &HttpClient, req: RequestSpec) -> anyhow::Result<Fetc
     fetch_with_client(&request_client, req).await
 }
 
-/// Fetch with a caller-owned client. Book-source callers use a client scoped
-/// to one source, preserving redirects and cookies without sharing them with
-/// another source.
 pub async fn fetch_with_client(
     request_client: &reqwest::Client,
     req: RequestSpec,
@@ -163,10 +139,6 @@ pub async fn fetch_with_client(
     fetch_inner(request_client, req, false).await
 }
 
-/// 字节级请求: 请求体按原始字节发送, 响应体保留原始字节。
-///
-/// 调用方必须使用关闭了自动解压的客户端(见 `build_raw_source_client`),
-/// 否则 `Content-Encoding` 对应的字节在到达这里之前就已经被解压。
 pub async fn fetch_raw_with_client(
     request_client: &reqwest::Client,
     req: RequestSpec,
@@ -174,11 +146,6 @@ pub async fn fetch_raw_with_client(
     fetch_inner(request_client, req, true).await
 }
 
-/// 下载用请求: `Content-Encoding` 交给 reqwest 正常解压, 但**不做字符集解码**,
-/// 因此 `raw_body` 是站点真正发出的文件字节(可能是 GBK 的 TXT、EPUB、ZIP)。
-///
-/// 与 [`fetch_raw_with_client`] 的区别只在调用方传入的客户端: 这里用书源的
-/// 普通客户端(开启了 gzip/br/deflate)。
 pub(crate) async fn fetch_bytes_with_client(
     request_client: &reqwest::Client,
     req: RequestSpec,
@@ -197,7 +164,6 @@ async fn fetch_inner(
     let mut last_err: Option<anyhow::Error> = None;
     let max_retries = req.retry;
     for attempt in 0..=max_retries {
-        // 每次尝试前检查取消，避免取消后还去等超时。
         crate::cancel::check()?;
         let req = req.clone();
         let mut builder = match req.method {
@@ -208,22 +174,12 @@ async fn fetch_inner(
             HttpMethod::PATCH => request_client.patch(&req.url),
             HttpMethod::DELETE => request_client.delete(&req.url),
         };
-        // 是否跟随 3xx 由调用方选用的 client 决定: `java.get/head/post` 走
-        // 不跟随的 client, 以便脚本读到 302 的 `Location`
-        // (见 `http_client::build_source_client_no_redirect`)。
         if let Some(timeout) = req.timeout {
             builder = builder.timeout(timeout);
         }
 
         let mut has_content_type = false;
         let mut injected_host = false;
-        // 显式把 `Host` 放在第一个首部。
-        //
-        // Cloudflare 的托管挑战会按首部写法识别客户端: 同一请求把 `Host` 放在
-        // 首位、其余首部用 Title-Case 就返回 200, 换成 hyper 默认的「Host 最后 +
-        // 全小写」就是 403 `cf-mitigated: challenge`(实测, 逐项二分确认)。
-        // hyper 在没有显式 `Host` 时会自己补一个并放在最后, 所以书源请求需显式给出;
-        // 地址里带的端口/用户信息由 `host_header_value` 处理。
         if let Some(host) = host_header_value(&req.url) {
             let already = req
                 .headers
@@ -257,16 +213,7 @@ async fn fetch_inner(
             builder = builder.body(body);
         }
 
-        // `guard` 一被取消就把 `send` 的 future 丢掉，reqwest 随之关掉连接 ——
-        // 这才是"立刻停"而不是"等下一次超时"。
         let sent = crate::cancel::guard(builder.send()).await?;
-        // 换域跳转会让「显式 `Host`」变成毒药：reqwest 跟随 3xx 时原样沿用我们注入
-        // 的 `Host`，目标是新域却仍宣称旧域，对端于是再回 301 指回新域，直到
-        // `too many redirects`（实测 `m.xxx.net` → `m.xxx.com` 必现）。
-        //
-        // 这类站点只能放弃「Host 首位」这一个 Cloudflare 优化：不注入 `Host`
-        // 重发一次，交给 hyper 按当前地址生成。能走到这里说明首跳已经成功了，
-        // 站点本来也没在用它挡我们，重发是安全的。
         let sent = match sent {
             Err(err) if req.follow_redirects && is_too_many_redirects(&err) => {
                 let mut retry = match req.method {
@@ -292,10 +239,6 @@ async fn fetch_inner(
             }
             other => other,
         };
-        // 跨域跳转（CDN 下载最常见：`dl.example.com` → `dl1.example.com`）会
-        // 让显式的 `Host` 跟到新域，目标服务器按 Host 拒绝（实测轻小说文库的
-        // TXT 下载回 403）。响应还没读 body，丢掉重发一次即可；只在失败时重发，
-        // 所以成功路径不会多一次请求。
         let sent = match sent {
             Ok(res)
                 if injected_host
@@ -326,8 +269,6 @@ async fn fetch_inner(
             }
             other => other,
         };
-        // 429 / 503 想让人等多久，由站点自己说（`Retry-After`）。默认那 200ms 的
-        // 退避对限速站等于没等：连着撞三次只会把限速窗口拖长。
         let mut wait_hint: Option<Duration> = None;
         match sent {
             Ok(res) => {
@@ -349,10 +290,7 @@ async fn fetch_inner(
                             .map(|value| (name.to_string(), value.to_string()))
                     })
                     .collect::<Vec<_>>();
-                // 读 body 同样可以取消（下载中途放弃）。
                 let bytes = crate::cancel::guard(res.bytes()).await??;
-                // 只有字节级请求才需要保留原始字节; 文本路径直接解码,
-                // 避免每个响应都多一次整体拷贝。
                 let raw_body = if raw { bytes.to_vec() } else { Vec::new() };
                 let mut body = if req
                     .response_type
@@ -373,19 +311,6 @@ async fn fetch_inner(
                 {
                     body = format!("<?xml version=\"1.0\"?>{}", body);
                 }
-                // 非 2xx 一律重试，对齐 legado `OkHttpUtils.newCallResponse`：
-                //
-                //   for (i in 0..retry) {
-                //       response = newCall(...).await()
-                //       if (response.isSuccessful) return response
-                //   }
-                //
-                // 重试所有非 2xx，不只是 5xx：「一次性挑战 Cookie」的站点
-                // （如 xsbook.org，Tengine）对未授权请求回 403 +
-                // `Set-Cookie: <随机名>=<值>`，带上即 200；书源脚本为绕限频会先
-                // 清 Cookie，于是每个详情/目录/正文请求都要再过一次挑战。
-                //
-                // 重试次数仍由书源的 `retry` 选项决定（默认 2），不额外放大。
                 if !is_successful && attempt < max_retries {
                     wait_hint = retry_after(&status, &headers);
                     last_err = Some(anyhow::anyhow!("request failed with status {}", status));
@@ -410,17 +335,12 @@ async fn fetch_inner(
             let wait = wait_hint
                 .take()
                 .unwrap_or_else(|| Duration::from_millis(200 * (attempt as u64 + 1)));
-            // 退避期间同样可以取消。
             crate::cancel::guard(sleep(wait)).await?;
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("fetch failed")))
 }
 
-/// `Retry-After` 告诉我们的等待时长。
-///
-/// 只认整数秒（HTTP-date 形态少见，退回到默认退避），并且压一个上限：站点完全可以
-/// 回 `Retry-After: 3600`，真等一小时比失败还难受。10 秒足够避开一次限速窗口。
 fn retry_after(status: &u16, headers: &[(String, String)]) -> Option<Duration> {
     if !matches!(status, 429 | 503) {
         return None;
@@ -434,7 +354,6 @@ fn retry_after(status: &u16, headers: &[(String, String)]) -> Option<Duration> {
     Some(Duration::from_secs(seconds.clamp(1, MAX_RETRY_AFTER_SECS)))
 }
 
-/// `Retry-After` 的上限。
 const MAX_RETRY_AFTER_SECS: u64 = 10;
 
 fn url_host(url: &str) -> Option<String> {
@@ -448,8 +367,6 @@ pub(crate) fn decode_body(
     charset: Option<&str>,
     content_type: Option<&str>,
 ) -> String {
-    // URL charset controls request encoding. A declared response encoding takes
-    // precedence, including HTML pages returned by an UTF-8 search endpoint.
     let label = charset_from_content_type(content_type)
         .or_else(|| charset_from_html_meta(bytes))
         .or_else(|| {
@@ -473,24 +390,10 @@ pub(crate) fn decode_body(
     strip_bom(&text).to_string()
 }
 
-/// 去掉响应体开头的 BOM。
-///
-/// 站点偶尔会在 JSON 前面带一个 `\u{FEFF}`（实测某站的目录接口就是）。
-/// `serde_json` / JSONPath 会把 BOM 当非法字符，整段解析失败，
-/// 于是目录和搜索都变成 0 条 —— 阅读页表现为「打开书一直转圈、目录空白」，
-/// 用户只能反复换源。
-///
-/// legado 的 HTTP 层在按 charset 解码时就会消费掉 BOM（`String(response.body)`
-/// 走 Gson 的 Reader），所以拿到的 JSON 里没有它。这里在解码处统一剥掉，
-/// 比让每条 JSON 规则各自容错更彻底。
 fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
-/// 从 URL 里取出 `Host` 首部的值(含非默认端口, 去掉 userinfo)。
-///
-/// 显式 `Host` 是为了让首部顺序与真实浏览器一致(见 `fetch_inner` 里的说明)。
-/// IPv6 字面量要保留方括号; 解析失败时返回 `None`, 交给 hyper 自行补。
 fn host_header_value(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     let host = parsed.host_str()?;
@@ -635,8 +538,6 @@ mod tests {
         assert!(text.contains("飞卢小说"));
     }
 
-    /// 带 BOM 的 JSON 必须剥掉，否则 `serde_json` 直接报 "expected value"，
-    /// 目录/搜索会被静默解析成 0 条（issue #22 的"打开书一直转圈"）。
     #[test]
     fn decode_body_strips_utf8_bom() {
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
@@ -649,7 +550,6 @@ mod tests {
         assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok());
     }
 
-    /// 没有 BOM 时不能改变内容。
     #[test]
     fn decode_body_leaves_plain_json_untouched() {
         let text = decode_body(br#"{"a":1}"#, None, Some("application/json"));

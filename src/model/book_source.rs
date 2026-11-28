@@ -55,17 +55,6 @@ impl BookSource {
         self.enabled != Some(false)
     }
 
-    /// 检测书源可用性时使用的搜索关键词。
-    ///
-    /// 默认值取 `"我的"` 而不是 `"测试"`: 书源站点普遍是小说站, "我的" 这类高频
-    /// 泛词几乎必然能搜到结果, 而 "测试"/"测试书籍" 在真实站点上常常一本书都搜不到,
-    /// 于是"搜索解析为空"会把**完全正常的书源误判成失效**。Legado 官方默认值同样是
-    /// "我的" (CheckSource.kt: `var keyword = "我的"`)。
-    ///
-    /// `checkKeyWord` 不可用时回退到默认值, 与 Legado 的 `getCheckKeyword` 对齐:
-    /// 它要求关键词不是空串, 且**不含 `http` / `::` / `++` / `--`** —— 这些子串说明
-    /// 该字段里填的是 URL 或规则语法片段(如 `a++b--c`), 拿去搜索必然解析为空,
-    /// 从而把好源误判失效。
     pub fn check_keyword(&self) -> String {
         self.rule_search
             .as_ref()
@@ -82,34 +71,23 @@ impl BookSource {
     }
 }
 
-/// 检测书源可用性时的默认搜索关键词(与 Legado 官方一致)。
 pub const DEFAULT_CHECK_KEYWORD: &str = "我的";
 
-/// 发现页分类项，对应 legado `ExploreKind`。
-///
-/// 它不只是"一个分类链接"：`type` 决定渲染成什么控件，`action` 是该控件的
-/// 点击脚本，`chars`/`default` 是 select 与 toggle 的选项与初值。聚合类书源的
-/// 发现页筛选栏、搜索框、刷新按钮全靠这几个字段。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ExploreKind {
     pub title: String,
     pub url: Option<String>,
-    /// `url` | `text` | `button` | `toggle` | `select`，见 `ExploreKindType`。
-    /// 字段名 `kind_type` 是为了避开 Rust 关键字，线上 JSON 键仍是 `type`
-    /// （书源里就写作 `type`，前端也按 `type` 读）。
     #[serde(rename = "type")]
     pub kind_type: Option<String>,
     pub action: Option<String>,
     pub chars: Option<Vec<Option<String>>>,
     pub default: Option<String>,
-    /// 控件显示名：`'字面量'` 直接取用，否则是段 JS（legado 语义）。
     pub view_name: Option<String>,
     pub style: Option<Value>,
 }
 
 impl ExploreKind {
-    /// 归一化后的控件类型；legado 缺省值是 `url`。
     pub fn kind_type(&self) -> ExploreKindType {
         match self.kind_type.as_deref().map(str::trim) {
             Some("text") => ExploreKindType::Text,
@@ -120,7 +98,6 @@ impl ExploreKind {
         }
     }
 
-    /// 非空选项列表（legado 的 `chars` 允许含 null 元素，需过滤）。
     pub fn chars_list(&self) -> Vec<String> {
         self.chars
             .as_deref()
@@ -132,7 +109,6 @@ impl ExploreKind {
     }
 }
 
-/// legado `ExploreKind.Type`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExploreKindType {
     Url,
@@ -212,34 +188,6 @@ fn deserialize_login_ui<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-/// 把「本该是字符串、却写成了 JSON 对象/数组」的字段还原成字符串。
-///
-/// ## 为什么需要
-///
-/// legado 用 **Gson** 反序列化书源。Gson 的 `TypeAdapters.STRING` 对非字符串
-/// 输入走 `nextString()`：对象被序列化成紧凑 JSON、数组取第一个元素，**从不
-/// 报类型错误**。所以手机端对这类「格式不严谨」的源照单全收。
-///
-/// serde 是严格类型检查，同一个源会直接失败：
-///
-/// ```text
-/// bad request: invalid type: map, expected a string
-/// ```
-///
-/// 用户看到的就是「这个源无法导入」，而同一份 JSON 在手机上正常
-/// （yckceo 8048 / twkan.cc 的 `header` 就写成了对象）。
-///
-/// ## 处理范围
-///
-/// 只覆盖 `BookSource` 里声明为 `Option<String>` 的字段。对象/数组原样
-/// `to_string()` 回字符串 —— 与 Gson 的 `nextString()` 一致，下游解析
-/// （`parse_source_headers` 按 JSON 解析 `header`、规则引擎按规则串求值）
-/// 拿到的仍是它原本期望的形态。
-///
-/// 规则对象（`ruleSearch` / `ruleToc` …）的子字段不在这里处理：它们经
-/// `deserialize_rule_option` 走 `Value` 中转，塞对象同样会失败，但真实书源里
-/// 从未出现过（836 个样本零命中），贸然放宽反而会把写错的规则悄悄变成
-/// 「合法但无用」的字符串。
 fn normalize_string_fields(obj: &mut serde_json::Map<String, Value>) {
     const STRING_FIELDS: &[&str] = &[
         "bookSourceName",
@@ -267,10 +215,7 @@ fn normalize_string_fields(obj: &mut serde_json::Map<String, Value>) {
             continue;
         };
         let normalized = match value {
-            // 与 legado `StringJsonDeserializer` 一致：非标量一律 `toString()`
-            // （紧凑 JSON）。
             Value::Object(_) | Value::Array(_) => Some(Value::String(value.to_string())),
-            // 标量：`isJsonPrimitive → asString`（`true` → `"true"`、`3` → `"3"`）。
             Value::Bool(flag) => Some(Value::String(flag.to_string())),
             Value::Number(number) => Some(Value::String(number.to_string())),
             _ => None,
@@ -292,8 +237,6 @@ pub fn migrate_legacy_book_source_value(mut value: Value) -> Value {
 
     move_if_absent(obj, "ruleBookUrlPattern", "bookUrlPattern");
     move_if_absent(obj, "serialNumber", "customOrder");
-    // Only URLs originating in the old schema need syntax migration. Modern
-    // fields can contain arbitrary JS/JSON; rewriting braces corrupts them.
     for (old, new) in [
         ("ruleFindUrl", "exploreUrl"),
         ("ruleSearchUrl", "searchUrl"),
@@ -329,7 +272,6 @@ pub fn migrate_legacy_book_source_value(mut value: Value) -> Value {
             }
         }
     }
-    // 字符串字段被写成 JSON 对象/数组时按 Gson 语义还原成字符串。
     normalize_string_fields(obj);
 
     migrate_rule_object(
@@ -431,9 +373,6 @@ fn migrate_rule_object(obj: &mut Map<String, Value>, target: &str, fields: &[(&s
         if target_obj.contains_key(*new) {
             continue;
         }
-        // 老键名有两个位置：规则对象**里面**（2.x：`ruleSearch.ruleSearchList`）
-        // 和书源顶层（更早的扁平写法）。嵌套的位置更具体，先取它；只找顶层会让
-        // 2.x 的源导入后规则全空。
         let value = target_obj.remove(*old).or_else(|| obj.remove(*old));
         if let Some(value) = value {
             if !value.as_str().map(str::trim).unwrap_or("x").is_empty() {
@@ -442,30 +381,11 @@ fn migrate_rule_object(obj: &mut Map<String, Value>, target: &str, fields: &[(&s
         }
     }
     if !target_obj.is_empty() {
-        // 规则子字段在书源格式里一律是**字符串**，但站点上下的源常把布尔/数字
-        // 直接写进去（`"canReName": true`）。legado 用 Gson，`nextString()` 对
-        // 标量照单全收（`true` → `"true"`、`3` → `"3"`），serde 则报
-        // `invalid type: boolean `true', expected a string`。
-        // 这里按 Gson 语义把标量转成字符串。
         normalize_rule_scalars(&mut target_obj);
         obj.insert(target.to_string(), Value::Object(target_obj));
     }
 }
 
-/// 把规则对象里「写成布尔/数字/对象/数组」的字段转成字符串。
-///
-/// 语义完全照搬 legado 的 `StringJsonDeserializer`（`GsonExtensions.kt`）：
-///
-/// ```kotlin
-/// json.isJsonPrimitive -> json.asString   // true → "true"、3 → "3"
-/// json.isJsonNull      -> null
-/// else                 -> json.toString() // 对象/数组 → 紧凑 JSON
-/// ```
-///
-/// 这个自定义反序列化器对 `INITIAL_GSON` 里的**所有** `String` 字段生效，
-/// 所以手机上任何字段写成什么类型都能导入；serde 严格类型检查则会直接
-/// 报 `invalid type: boolean `true', expected a string`（yckceo 8050 的
-/// `ruleBookInfo.canReName: true` 就是这样）。
 fn normalize_rule_scalars(fields: &mut Map<String, Value>) {
     for (_, value) in fields.iter_mut() {
         let converted = match &*value {
@@ -573,14 +493,11 @@ mod check_keyword_tests {
         }
     }
 
-    /// 默认关键词必须是"我的"而不是"测试": 后者在真实站点上常搜不到书,
-    /// 会把正常书源误判成失效。
     #[test]
     fn falls_back_to_a_generic_keyword_that_actually_returns_books() {
         let source = source_with_check_key_word(None);
         assert_eq!(source.check_keyword(), "我的");
 
-        // 空串/纯空白同样回退, 不能被当成"用户指定了空关键词"。
         for value in [Some(""), Some("   ")] {
             assert_eq!(
                 source_with_check_key_word(value).check_keyword(),
@@ -590,15 +507,12 @@ mod check_keyword_tests {
         }
     }
 
-    /// 源自己配置了关键词时必须优先使用(只取首尾空白后的原值)。
     #[test]
     fn prefers_source_configured_keyword() {
         let source = source_with_check_key_word(Some("  剑来  "));
         assert_eq!(source.check_keyword(), "剑来");
     }
 
-    /// 含 URL / 规则语法片段的关键词拿去搜索必然解析为空, 会误判失效 ——
-    /// 与 Legado `getCheckKeyword` 一致地回退默认值。
     #[test]
     fn rejects_url_or_rule_syntax_keywords() {
         for value in [
@@ -616,7 +530,6 @@ mod check_keyword_tests {
         }
     }
 
-    /// 没有 ruleSearch 的源也要能拿到默认关键词(不能 panic)。
     #[test]
     fn works_without_search_rule() {
         let source = BookSource {
@@ -634,8 +547,6 @@ mod migration_tests {
     use super::*;
     use serde_json::json;
 
-    /// 2.x 把老键名放在规则对象**里面**：`ruleSearch.ruleSearchList`。
-    /// 只认顶层的老迁移代码会把它们整条丢掉（源能导入，搜索/目录/正文全空）。
     #[test]
     fn nested_legacy_keys_move_into_the_rule_object() {
         let source = book_source_from_value(json!({

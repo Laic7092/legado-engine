@@ -1,13 +1,3 @@
-//! The C ABI. One handle owns the HTTP clients, cookies, the rule engine and
-//! the JavaScript runtime; each call fetches, parses and answers, or returns
-//! NULL and sets the handle's last error.
-//!
-//! A handle can be used from several threads at once; answers and errors are
-//! kept per calling thread. Every returned pointer is valid until the next
-//! call on that thread.
-
-// 这个模块本身就是 C ABI：每个函数都要解引用宿主传来的指针，而 `extern "C"`
-// 函数不能是 `unsafe fn`（那会改变签名）。指针的约定写在 `legado.h` 里。
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::RefCell;
@@ -28,11 +18,6 @@ pub struct LegadoEngine {
     inner: Engine,
 }
 
-// Answers and errors belong to the calling thread. The engine itself is safe
-// to use from several threads at once (its JS contexts are thread-local and
-// its HTTP/session state is locked); this is what lets the app search several
-// sources in parallel on one handle. Each pointer stays valid until the next
-// call on that thread, as before.
 thread_local! {
     static RESULT: RefCell<CString> = RefCell::new(CString::default());
     static SOURCES_RESULT: RefCell<CString> = RefCell::new(CString::default());
@@ -87,11 +72,6 @@ fn source(json: &str) -> anyhow::Result<BookSource> {
     serde_json::from_str(json).map_err(|error| anyhow::anyhow!("source JSON: {error}"))
 }
 
-/// The text a failure leaves in `legado_last_error`.
-///
-/// Cancellation is reported as exactly [`crate::cancel::CANCELLED`] whichever
-/// checkpoint noticed it, so `strcmp(legado_last_error(handle), LEGADO_CANCELLED)`
-/// is the whole test a host needs.
 fn error_message(error: &anyhow::Error) -> String {
     if crate::cancel::is_cancelled(error) {
         crate::cancel::CANCELLED.to_string()
@@ -113,10 +93,6 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "unknown panic".to_string())
 }
 
-/// Turn a caught call into an answer or a last-error. Kept separate from
-/// [`run_json`] because `legado_import` and `legado_replace` work without a
-/// handle (an inline payload needs no HTTP client, and replace rules never
-/// touch the network).
 fn settled<T: serde::Serialize>(result: std::thread::Result<anyhow::Result<T>>) -> *const c_char {
     match result {
         Ok(Ok(value)) => match serde_json::to_string(&value) {
@@ -174,35 +150,20 @@ where
     settled_text(catch_unwind(AssertUnwindSafe(|| f(engine))))
 }
 
-/// Cancel every call this handle is running right now.
-///
-/// Returns immediately and is safe to call from any thread, including while
-/// another thread is inside a call on the same handle. The cancelled calls
-/// fail with `legado_last_error` exactly `LEGADO_CANCELLED`; calls started
-/// afterwards run normally (the cancel is not sticky).
-///
-/// The point is latency: without it, a search the user already left keeps a
-/// thread blocked on timeouts and retries for up to a minute. Safe with a NULL
-/// handle (does nothing).
 #[no_mangle]
 pub extern "C" fn legado_cancel(engine: *mut LegadoEngine) {
     if engine.is_null() {
         return;
     }
-    // No `catch_unwind`: `Engine::cancel` only swaps a pointer and fires a
-    // flag, and the unwind would be a bug we want to see, not swallow.
     unsafe { &*engine }.inner.cancel();
 }
 
 #[no_mangle]
 pub extern "C" fn legado_version() -> *const c_char {
-    // 版本号取自 Cargo.toml，不要在代码里另写一份。
     static VERSION: &[u8] = concat!("legado-engine ", env!("CARGO_PKG_VERSION"), "\0").as_bytes();
     VERSION.as_ptr() as *const c_char
 }
 
-/// Open the engine. `config_json` may be NULL for the defaults:
-/// `{"storageDir": null, "proxy": null, "timeoutSecs": 15, "userNs": "legado-engine", "direct": false}`.
 #[no_mangle]
 pub extern "C" fn legado_open(config_json: *const c_char) -> *mut LegadoEngine {
     let parsed = catch_unwind(AssertUnwindSafe(|| {
@@ -245,8 +206,6 @@ pub extern "C" fn legado_close(engine: *mut LegadoEngine) {
     unsafe { drop(Box::from_raw(engine)) };
 }
 
-/// The last error of this handle, or the last `legado_open` error for NULL.
-/// Empty when there is none; the pointer stays valid until the next call.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SourceSummary {
@@ -261,8 +220,6 @@ struct SourceSummary {
     has_js: bool,
 }
 
-/// Parse a source list (an array, or one object) into source metadata.
-/// Entries without a URL are skipped.
 #[no_mangle]
 pub extern "C" fn legado_sources(json: *const c_char) -> *const c_char {
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -361,12 +318,6 @@ pub extern "C" fn legado_explore(
     })
 }
 
-/// One page of an explore category, with the values for `{{key}}` / `{{page}}`
-/// in the category URL.
-///
-/// This is the paging entry point: a source whose explore URL is
-/// `/list?page={{page}}` keeps answering page one through `legado_explore`,
-/// so a host that never calls this one cannot page the 发现 page.
 #[no_mangle]
 pub extern "C" fn legado_explore_page(
     engine: *mut LegadoEngine,
@@ -427,12 +378,6 @@ pub extern "C" fn legado_content(
     })
 }
 
-/// Download a file with the source's headers, cookies and proxy, and write it
-/// to `dest_path`. Answers
-/// `{"path":"…","size":123,"contentType":null,"charset":"gb18030","url":"…"}`.
-///
-/// `charset` is sniffed from the file itself (declared charset, BOM, UTF-8,
-/// else GB18030); the bytes are written verbatim.
 #[no_mangle]
 pub extern "C" fn legado_download(
     engine: *mut LegadoEngine,
@@ -507,7 +452,6 @@ pub extern "C" fn legado_set_cookie(
     })
 }
 
-/// Run a rule against text already in hand, without a network request.
 #[no_mangle]
 pub extern "C" fn legado_eval_rule(
     engine: *mut LegadoEngine,
@@ -525,18 +469,6 @@ pub extern "C" fn legado_eval_rule(
     })
 }
 
-/// Import whatever the user has: a `legado://import/…` share link, a URL, a
-/// base64 payload or the JSON itself.
-///
-/// `engine` may be NULL when the payload is inline (no download needed). The
-/// answer is
-/// `{"declaredKind":…,"url":…,"origin":…,"bookSources":[…],"rssSources":[…],
-///   "replaceRules":[…],"unknown":0}` — entries are the original JSON objects,
-/// so fields this engine does not know survive the round trip.
-///
-/// `declaredKind` is the intent from the link (`bookSource`, `rssSource`,
-/// `replaceRule`, …); the arrays are classified by **shape**, so a mixed
-/// collection lands in the right buckets.
 #[no_mangle]
 pub extern "C" fn legado_import(engine: *mut LegadoEngine, raw: *const c_char) -> *const c_char {
     let handle = if engine.is_null() {
@@ -553,18 +485,6 @@ pub extern "C" fn legado_import(engine: *mut LegadoEngine, raw: *const c_char) -
     })))
 }
 
-/// Run replace rules (净化) over text. No network, no handle.
-///
-/// `rules_json` is a `ReplaceRule` array, `context_json` may be NULL or
-/// `{"bookName":…,"bookUrl":…,"sourceUrl":…}` (empty string means the same as
-/// NULL), and `target`
-/// is `"title"` or `"content"` (NULL means content).
-///
-/// The answer is
-/// `{"text":…,"applied":[…],"skipped":[…],"errors":[…]}`: rules that were
-/// filtered out (`disabled`, `scope`, `title`, …) and rules that failed (a
-/// pattern this engine cannot compile) are **reported**, never silently
-/// ignored — "I added a rule and nothing happened" is the usual complaint.
 #[no_mangle]
 pub extern "C" fn legado_replace(
     rules_json: *const c_char,
@@ -577,8 +497,6 @@ pub extern "C" fn legado_replace(
             serde_json::from_str(text(rules_json, "rules_json")?)
                 .map_err(|error| anyhow::anyhow!("rules JSON: {error}"))?;
         let body = text(body, "text")?;
-        // 空串和 NULL 一样当"没有上下文"：宿主从设置里读一个空字符串过来是常态，
-        // 让它变成 "EOF while parsing a value" 只会变成一句无从下手的报错。
         let raw_context = if context_json.is_null() {
             ""
         } else {
@@ -618,9 +536,6 @@ struct RssSourceSummary {
     has_js: bool,
 }
 
-/// Parse an RSS source list (an array, or one object) into
-/// `{name, url, group, enabled, comment, sortUrl, singleUrl, hasJs}`.
-/// `sortUrl` is the category JSON; the host parses it, like `exploreUrl`.
 #[no_mangle]
 pub extern "C" fn legado_rss_sources(json: *const c_char) -> *const c_char {
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -681,8 +596,6 @@ pub extern "C" fn legado_rss_sources(json: *const c_char) -> *const c_char {
     }
 }
 
-/// One page of an RSS list: `{"articles":[…],"nextUrl":"…"}`.
-/// `sort_url` may be NULL for the source's own `sourceUrl`.
 #[no_mangle]
 pub extern "C" fn legado_rss_articles(
     engine: *mut LegadoEngine,
@@ -701,7 +614,6 @@ pub extern "C" fn legado_rss_articles(
     })
 }
 
-/// One article's body, following `ruleNextPage`.
 #[no_mangle]
 pub extern "C" fn legado_rss_content(
     engine: *mut LegadoEngine,

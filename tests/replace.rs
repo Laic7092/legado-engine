@@ -1,5 +1,3 @@
-//! 替换净化（`legado_replace`）：过滤、范围、脚本、保护、报错。不需要网络。
-
 use std::ffi::{CStr, CString};
 
 use legado_engine::abi::{legado_last_error, legado_replace};
@@ -79,7 +77,6 @@ fn a_title_rule_only_runs_when_the_rule_allows_titles() {
     let value = replace(rules, "第1章", None, Some("title"));
     assert_eq!(value["text"], "Chapter 1章");
 
-    // 反过来：正文开关关掉的规则不该碰正文，但要说明为什么没碰。
     let only_title = r#"[{"id":2,"name":"只改标题","pattern":"第","replacement":"X","scopeTitle":true,"scopeContent":false}]"#;
     let value = replace(only_title, "第1章", None, None);
     assert_eq!(value["text"], "第1章");
@@ -155,7 +152,6 @@ fn an_empty_rule_list_changes_nothing() {
 
 #[test]
 fn a_literal_rule_does_not_expand_group_references() {
-    // 非正则规则的 replacement 是字面量（Java String.replace 语义），`$1` 不该展开。
     let value = replace(r#"[{"pattern":"a","replacement":"[$1]"}]"#, "a", None, None);
     assert_eq!(value["text"], "[$1]");
 }
@@ -198,7 +194,6 @@ fn a_runaway_script_times_out_and_keeps_the_text() {
     let value = replace(rules, "aaa", None, None);
     assert_eq!(value["text"], "aaa");
     let error = value["errors"][0]["error"].as_str().unwrap();
-    // 提示里要说人话：200 毫秒不能被四舍五入成 "0 秒"。
     assert!(error.contains("毫秒"), "{error}");
 }
 

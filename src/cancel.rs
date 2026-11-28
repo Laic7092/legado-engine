@@ -1,38 +1,11 @@
-//! Cooperative cancellation.
-//!
-//! A [`CancelToken`] is a flag plus a wake-up. The token of the running call is
-//! attached to the thread ([`scope`]); every blocking point — HTTP send, body
-//! read, retry backoff, rate-limit window, source JavaScript — checks it and
-//! fails with a [`Cancelled`] error.
-//!
-//! Cancellation is cooperative: the guarantee is that the call returns promptly,
-//! not that it stops at an exact instruction. Bytes already written are not
-//! rolled back.
-//!
-//! # Levels
-//!
-//! * [`crate::pipeline::Engine::canceller`] — a [`Canceller`] cloneable into
-//!   another thread; `legado_cancel(engine)` in C.
-//! * [`scope`] — a token for one call. Enclosing tokens stay live, so
-//!   cancelling either one stops the work.
-//!
-//! A cancel affects the calls in flight; later calls run normally.
-//!
-//! # Telling cancellation apart from failure
-//!
-//! In Rust: `error.downcast_ref::<Cancelled>().is_some()` (survives the context
-//! layers the pipeline adds). In C: [`CANCELLED`], i.e. `LEGADO_CANCELLED`.
-
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
-/// The exact message a cancelled call leaves in `legado_last_error`.
 pub const CANCELLED: &str = "cancelled";
 
-/// A one-shot "stop what you are doing" flag.
 #[derive(Debug, Default)]
 pub struct CancelToken {
     cancelled: AtomicBool,
@@ -45,7 +18,6 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        // Set the flag before waking the sleepers: a woken task must see it.
         self.cancelled.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
     }
@@ -54,10 +26,7 @@ impl CancelToken {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    /// Resolves once the token is cancelled (immediately if it already is).
     pub async fn cancelled(&self) {
-        // `enable()` registers before the flag is read, which closes the
-        // window where a cancel between the two would be lost.
         let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -68,7 +37,6 @@ impl CancelToken {
     }
 }
 
-/// The error every cancelled call fails with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cancelled;
 
@@ -80,28 +48,18 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
-/// A cancelled error, ready to be returned.
 pub fn error() -> anyhow::Error {
     anyhow::Error::new(Cancelled)
 }
 
-/// Was this failure a cancellation rather than a real one?
-///
-/// Works through the `.context(...)` layers the pipeline adds, so callers do
-/// not have to know where in the stack the checkpoint fired.
 pub fn is_cancelled(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Cancelled>().is_some()
 }
 
 thread_local! {
-    /// Tokens of the calls running on this thread, innermost last.
     static CURRENT: RefCell<Vec<Arc<CancelToken>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Makes `token` the token of the current thread until the handle is dropped.
-///
-/// Callers are expected to attach and drop it on the same thread (the pipeline
-/// does its work on the calling thread, so this holds naturally).
 pub struct Scope(());
 
 impl Drop for Scope {
@@ -112,32 +70,23 @@ impl Drop for Scope {
     }
 }
 
-/// Attach `token` to this thread for as long as the returned handle lives.
 pub fn scope(token: Arc<CancelToken>) -> Scope {
     CURRENT.with(|stack| stack.borrow_mut().push(token));
     Scope(())
 }
 
-/// The innermost token of the call running on this thread, if any.
 pub fn current() -> Option<Arc<CancelToken>> {
     CURRENT.with(|stack| stack.borrow().last().cloned())
 }
 
-/// Every token of the call running on this thread, outermost first.
 fn tokens() -> Vec<Arc<CancelToken>> {
     CURRENT.with(|stack| stack.borrow().clone())
 }
 
-/// Is the call running on this thread cancelled?
-///
-/// Every enclosing scope counts: the engine's own token and a `scope()` a Rust
-/// caller attached outside it both stop the work. Anything else would make
-/// nesting silently ignore the outer cancel.
 pub fn requested() -> bool {
     CURRENT.with(|stack| stack.borrow().iter().any(|token| token.is_cancelled()))
 }
 
-/// Fail with a [`Cancelled`] error if the current call was cancelled.
 pub fn check() -> anyhow::Result<()> {
     if requested() {
         return Err(error());
@@ -145,16 +94,8 @@ pub fn check() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How often [`wait`] re-checks the enclosing scopes.
-///
-/// The innermost token wakes the waiter immediately; the outer ones are polled
-/// because watching an arbitrary number of them would need a combinator per
-/// token. 50ms is below what a user can notice and costs nothing on a download.
 const OUTER_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Resolves when the current call is cancelled; never, if it has no token.
-///
-/// Meant for `tokio::select!` around anything that can block.
 pub async fn wait() {
     if tokens().is_empty() {
         return std::future::pending().await;
@@ -175,10 +116,6 @@ pub async fn wait() {
     }
 }
 
-/// Await `future`, giving up as soon as the current call is cancelled.
-///
-/// The future is dropped on cancellation, which is what closes the socket:
-/// `reqwest` aborts the request when its future goes away.
 pub async fn guard<F: std::future::Future>(future: F) -> anyhow::Result<F::Output> {
     if requested() {
         return Err(error());
@@ -190,10 +127,6 @@ pub async fn guard<F: std::future::Future>(future: F) -> anyhow::Result<F::Outpu
     }
 }
 
-/// The mutex-protected "token of whatever is running now".
-///
-/// Cancelling swaps in a fresh token and fires the old one, so the cancel is
-/// one-shot per call: the next call on the same handle starts uncancelled.
 #[derive(Debug, Clone)]
 pub struct Canceller {
     current: Arc<Mutex<Arc<CancelToken>>>,
@@ -206,19 +139,16 @@ impl Canceller {
         }
     }
 
-    /// The token to attach to a call that is starting now.
     pub fn token(&self) -> Arc<CancelToken> {
         self.lock().clone()
     }
 
-    /// Cancel the calls in flight. Later calls are unaffected.
     pub fn cancel(&self) {
         let fresh = CancelToken::new();
         let old = {
             let mut slot = self.lock();
             std::mem::replace(&mut *slot, fresh)
         };
-        // Fire it after releasing the lock: a woken task may want the slot.
         old.cancel();
     }
 
@@ -241,8 +171,6 @@ mod tests {
 
     #[test]
     fn an_outer_cancel_stops_an_inner_scope() {
-        // 引擎在自己的调用里压一个令牌；Rust 调用方在外面再压一个。
-        // 任何一个被取消都要能停下工作，否则外层的取消会被静默忽略。
         let outer = CancelToken::new();
         let inner = CancelToken::new();
         let _outer = scope(outer.clone());

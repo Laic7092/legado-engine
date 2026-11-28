@@ -21,8 +21,6 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             artifact: linux-x64
-          # Apple 目标统一用 macos-latest（arm64）：x86_64 直接在上面交叉编译，
-          # 不再用已退役的 macos-13 / macos-14 标签。
           - target: x86_64-apple-darwin
             os: macos-latest
             artifact: macos-x64
@@ -32,18 +30,13 @@ jobs:
           - target: aarch64-apple-ios
             os: macos-latest
             artifact: ios-arm64
-          # 只发真机切片：rquickjs-sys 的 bindgen 不认 `-ios-sim` triple，
-          # 模拟器需要额外 vendor 补丁，暂不发布。
-          # Windows 用 runner 自带的 MSVC：不需要 MSYS2/MinGW 和 CC 覆盖。
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             artifact: windows-x64
-          # asuka 在 Windows 上按 `x86_64-windows-gnu` 链接，MSVC 的 .lib 用不了。
           - target: x86_64-pc-windows-gnu
             os: ubuntu-latest
             artifact: windows-x64-gnu
             mingw: x86_64-w64-mingw32
-          # armv7 的 clang wrapper 叫 `armv7a-…`，所以 linker 单独给一列。
           - target: aarch64-linux-android
             os: ubuntu-latest
             artifact: android-arm64
@@ -60,7 +53,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      # 补发时要按 release 的 tag 取源码，产物才对得上那个版本。
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_tag || github.ref }}
@@ -74,7 +66,6 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # rquickjs-sys 在 iOS 上没有预生成 bindings，bindgen 需要 Xcode 里的 libclang。
       - name: Point bindgen at Xcode libclang
         if: contains(matrix.target, 'ios')
         shell: bash
@@ -131,7 +122,6 @@ jobs:
           files: artifacts/*.tar.gz
           generate_release_notes: true
 
-  # 只上传新加的目标，旧产物不动。
   backfill:
     needs: build
     if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''

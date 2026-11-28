@@ -25,9 +25,6 @@ pub struct HttpClient {
     source_sessions: Arc<RwLock<HashMap<String, Arc<SourceSession>>>>,
     source_clients: Arc<RwLock<HashMap<String, Client>>>,
     source_storage_dir: Arc<RwLock<Option<PathBuf>>>,
-    /// Namespace for per-source sessions. The JS bindings (`java.ajax`, login
-    /// from jsLib) and the rule pipeline must share it, otherwise a login done
-    /// in a script lands in a different cookie jar than search/info fetches.
     user_ns: Arc<RwLock<String>>,
 }
 
@@ -92,11 +89,6 @@ impl HttpClient {
         self.source_context_with_proxy(user_ns, source_url, proxy)
     }
 
-    /// 与 [`Self::source_context`] 相同, 但**强制直连**(忽略系统/手动代理)。
-    ///
-    /// 代理出口是共享 IP, 容易被站点 WAF 整个拦掉(返回几百字节的 403 拒绝页);
-    /// 同一台机器的直连出口常常正常。书源请求在这种情况下用它重试一次,
-    /// 避免像 shuhaoxs.com 那样「手机端能看、桌面端整页空白」。
     pub fn source_context_direct(
         &self,
         user_ns: &str,
@@ -146,10 +138,6 @@ impl HttpClient {
                 client
             }
         };
-        // 不跟随重定向的孪生 client: legado 的 `java.get/head/post` 对应
-        // `Jsoup.connect(...).followRedirects(false)`, 书源靠读 302 的 `Location`
-        // 做两步搜索(先拿 searchid 再拼结果地址)。与上面的 client 共用同一个
-        // cookie jar, 登录态不受影响。按需构建, 只有真正用到才付这份开销。
         let no_redirect_key = format!("{client_key}::no-redirect");
         let client_no_redirect = match clients.get(&no_redirect_key) {
             Some(client) => client.clone(),
@@ -172,7 +160,6 @@ impl HttpClient {
         })
     }
 
-    /// 当前是否有代理生效。
     pub fn active_proxy(&self) -> Option<String> {
         self.active_proxy
             .read()
@@ -180,7 +167,6 @@ impl HttpClient {
             .clone()
     }
 
-    /// 完全不走代理的直连客户端。用于代理出口 IP 被目标站点限流时的回退。
     pub fn client_direct(&self) -> anyhow::Result<Client> {
         build_client(self.timeout_secs, None)
     }
@@ -195,9 +181,6 @@ impl HttpClient {
         }
     }
 
-    /// Build a fresh client with its own cookie jar. The shared client is kept
-    /// for unrelated requests (RSS, updates, etc.), while book-source traffic
-    /// uses one client per source so sessions cannot cross-contaminate.
     pub fn new_client_with_proxy(&self, proxy: Option<&str>) -> anyhow::Result<Client> {
         let configured_proxy = match proxy.map(str::trim).filter(|value| !value.is_empty()) {
             Some(value) => resolve_manual_proxy(value)?,
@@ -253,10 +236,6 @@ impl HttpClient {
         })
     }
 
-    /// Discard the reqwest cookie jar by rebuilding the underlying Client with
-    /// the same proxy. Used when a source cookie is changed/cleared so stale
-    /// session cookies accumulated in the jar (e.g. an expired login session
-    /// written by an antivirus-degraded page) stop being attached to requests.
     pub fn reset_cookie_jar(&self) -> anyhow::Result<()> {
         let configured_proxy = self
             .active_proxy
@@ -290,12 +269,6 @@ pub(crate) fn build_source_client(
         .map_err(Into::into)
 }
 
-/// 与 [`build_source_client`] 相同, 但不跟随 3xx。
-///
-/// 对应 legado 的 `Jsoup.connect(...).followRedirects(false)`(`java.get`/`java.head`/
-/// `java.post`)。书源用这种写法**读 302 响应的 `Location` 头**完成两步搜索:
-/// 先用搜索词换一个 `searchid`, 再拿它拼结果页地址。跟随后 `Location` 消失,
-/// 脚本在 `location.match(...)` 处抛空引用, 整个搜索直接失败。
 pub(crate) fn build_source_client_no_redirect(
     timeout_secs: u64,
     proxy: Option<&str>,
@@ -308,11 +281,6 @@ pub(crate) fn build_source_client_no_redirect(
         .map_err(Into::into)
 }
 
-/// 与 [`build_source_client`] 相同, 但关闭响应的自动解压。
-///
-/// `java.net.URL(...).openConnection()` 形态的脚本按 Java 语义自行处理
-/// `Content-Encoding`(例如源脚本自己 new GZIPInputStream), 自动解压会把已解压
-/// 的正文再解一次并丢掉原始头部, 因此这条路径必须拿到未解码的字节。
 pub(crate) fn build_raw_source_client(
     timeout_secs: u64,
     proxy: Option<&str>,
@@ -336,17 +304,6 @@ fn build_client_builder(
     Ok(builder)
 }
 
-/// 书源请求用的 builder: 在通用配置之上打开 **浏览器风格的首部写法**。
-///
-/// Cloudflare 的托管挑战(managed challenge)对某些站点不只看 UA, 还看首部的
-/// **大小写与顺序**: 同一份 `User-Agent` 用 `user-agent`(全小写)发出去直接
-/// `403 cf-mitigated: challenge`, 改成 `User-Agent` 并把 `Host` 放在第一个首部
-/// 就返回 200(实测站点上逐项二分确认)。reqwest/hyper 默认把首部全小写化 ——
-/// 与真实浏览器(Chrome 发的是 Title-Case)不一致, 于是「手机端能读、桌面端
-/// 整页被拦」。
-///
-/// `http1_title_case_headers` 只影响 HTTP/1.x(h2 要求小写, hyper 会自行处理),
-/// 显式 `Host` 由 [`crate::crawler::fetcher`] 注入到请求首位。
 fn build_source_builder(
     timeout_secs: u64,
     proxy: Option<&str>,
@@ -356,27 +313,12 @@ fn build_source_builder(
         .http1_only())
 }
 
-/// 一个请求的默认总超时。宿主可用 `config.timeoutSecs` 覆盖。
-///
-/// 15 秒：读一页正文不值得等 30 秒，更慢的站点基本已经不可用或被拦。
 pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
 
-/// 建连（TCP + TLS）上限。
-///
-/// 握手失败通常是链路问题而非站点慢，因此独立于总超时：即使总超时被调到 60 秒，
-/// 10 秒握不上手就按死链报错。
 const CONNECT_TIMEOUT_CAP_SECS: u64 = 10;
 
-/// 下载文件的总超时。
-///
-/// 页面那套 15 秒不适用于大文件（7MB 的 TXT 在 3G 上要三十余秒）。只要数据仍在
-/// 到达就继续下载，连接是否已死由 [`SOURCE_READ_TIMEOUT_SECS`] 判断。
 pub const DOWNLOAD_TIMEOUT_SECS: u64 = 30 * 60;
 
-/// 单次读取的容忍度（两次收到数据之间），与 OkHttp 的 `readTimeout = 60s` 对齐。
-///
-/// 只对总超时长于它的请求（下载）生效；页面请求在 15 秒时已经结束。两个轴分工
-/// 明确："用户愿意等多久" 与 "连接是否已死"。
 const SOURCE_READ_TIMEOUT_SECS: u64 = 60;
 
 fn build_builder_base(
@@ -384,28 +326,12 @@ fn build_builder_base(
     proxy: Option<&str>,
 ) -> anyhow::Result<reqwest::ClientBuilder> {
     let mut builder = Client::builder()
-        // TLS：与 legado 一致，**不校验证书与主机名**。
-        //
-        // legado 的 `HttpHelper.kt` 用的是 `SSLHelper.unsafeSSLSocketFactory` +
-        // `unsafeTrustManager` + `unsafeHostnameVerifier`，即全量跳过校验。书源
-        // 站点里自签名证书、过期证书、证书链不全、`m.xxx.net` 与 `m.xxx.com`
-        // 共用同一张证书的情况都很常见 —— 严格校验会直接把这些源判死，
-        // 表现成「手机端能读、桌面端报错」。
-        //
-        // 风险面与手机端相同：书源抓的是公开网页，唯一需要保密的是登录态
-        // Cookie，而那一层本来也是明文 HTTP 也照发。
         .danger_accept_invalid_certs(true)
         .danger_accept_invalid_hostnames(true)
-        // 建连：可配置的总超时之上再压一个 10 秒上限，死链路快点报错。
         .connect_timeout(Duration::from_secs(
             timeout_secs.clamp(1, CONNECT_TIMEOUT_CAP_SECS),
         ))
-        // 单次读取的容忍度（只对下载这类长请求有效）。
         .read_timeout(Duration::from_secs(SOURCE_READ_TIMEOUT_SECS))
-        // 总超时：就是配置里的那个数。
-        //
-        // 这里以前写的是 `SOURCE_READ_TIMEOUT_SECS.max(timeout_secs)`，于是把
-        // `timeoutSecs` 设成 10 实际还是 60 —— 配了个寂寞。现在原样生效。
         .timeout(Duration::from_secs(timeout_secs.max(1)));
     if let Some(proxy) = proxy {
         let bypass = NoProxy::from_string("localhost,127.0.0.1,::1");

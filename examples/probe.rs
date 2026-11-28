@@ -1,22 +1,3 @@
-//! Drive one book source from the command line.
-//!
-//! usage: cargo run --release --example probe -- <sources.json> search <key>
-//!        ... explore <url> [page]
-//!        ... info <bookUrl>
-//!        ... toc <bookUrl>
-//!        ... content <bookUrl> <chapterUrl>
-//!        ... download <bookUrl> [destDir]
-//!        ... eval <script>
-//!        import <share-link-or-url-or-json>
-//!        replace <rules.json> <text-file> [title|content]
-//!        rss <rss-source.json> [sortUrl] [content <index>]
-//!
-//! `download` uses ruleBookInfo.downloadUrls (one `name::url` per line, or a
-//! bare URL), then writes the file with legado_download's engine path.
-//!
-//! The last three do not need a book source: `import` exercises legado_import,
-//! `replace` runs replace rules over a text file, `rss` walks an RSS source.
-
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Context, Result};
@@ -53,8 +34,6 @@ fn main() -> Result<()> {
         ..Default::default()
     })?;
 
-    // Optional credentials for sources that log in from jsLib: keep them out of
-    // the source JSON (and out of shell history) via the environment.
     if let (Ok(user), Ok(pass)) = (std::env::var("LEGADO_USER"), std::env::var("LEGADO_PASS")) {
         let script = format!(
             "source.put('wenku8_user',{});source.put('wenku8_pass',{});",
@@ -157,7 +136,6 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// `import` / `replace` / `rss`: no book source involved.
 fn standalone(action: &str, args: Vec<String>) -> Result<()> {
     let engine = Engine::new(Config {
         storage_dir: std::env::var_os("LEGADO_STORAGE").map(PathBuf::from),

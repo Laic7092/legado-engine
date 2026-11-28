@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Build one target's static library and pack it as a release artifact.
-# usage: scripts/package.sh <rust-target> [artifact-name]
 set -euo pipefail
 
 target="${1:?usage: scripts/package.sh <rust-target> [artifact-name]}"
@@ -13,7 +11,6 @@ log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
 if ! cargo build --locked --release --target "$target" --lib >"$log" 2>&1; then
   cat "$log"
-  # 把错误尾行变成 GitHub annotation，公开仓库也能在 API 里看到失败原因。
   msg="$(tail -n 80 "$log" | sed 's/%/%25/g; s/\r$//' | awk 'BEGIN { ORS = "%0A" } { print }')"
   echo "::error title=cargo build ($target)::$msg"
   exit 1

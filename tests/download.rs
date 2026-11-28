@@ -1,6 +1,3 @@
-//! `Engine::download`: bytes go to disk verbatim, and the charset is sniffed
-//! from the file when the server does not declare one.
-
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -12,8 +9,6 @@ use legado_engine::pipeline::{Config, Engine};
 fn serve(gbk: &'static [u8]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    // Detached: the test process exits when the harness is done, and joining
-    // would block in `incoming()` waiting for a connection that never comes.
     thread::spawn(move || {
         for stream in listener.incoming().take(6) {
             let Ok(mut stream) = stream else { continue };

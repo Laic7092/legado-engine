@@ -8,8 +8,6 @@ use std::{
 };
 use url::Url;
 
-/// One source owns one cookie store, including requests made by its scripts.
-/// Cookies retain their normal domain/path/expiry rules within that source.
 pub struct SourceCookieJar {
     store: Mutex<CookieStore>,
     path: Option<PathBuf>,
@@ -48,17 +46,6 @@ impl SourceCookieJar {
             .join("; ")
     }
 
-    /// 当前 jar 里的全部 Cookie（供注入验证窗口，见
-    /// `book_service::source_session_cookies`）。
-    ///
-    /// `iter_any` 不做域名过滤 —— 这里要的就是「这个源自己的全部会话」，
-    /// 每个书源一个独立 jar，不会串台。
-    ///
-    /// **域级 / host-only 必须区分**：`CookieDomain::as_cow()` 对
-    /// `Suffix(".pili45.com")` 与 `HostOnly("www.pili45.com")` 都返回裸域名，
-    /// 直接拿去注入会把 host-only 的会话泄漏给整个域。这里给 `Suffix` 补回
-    /// 前导点（`CookieRecord.domain` 的约定就是「带点=域级、不带点=host-only」，
-    /// 与 `set_source_window_cookies` / `set_detailed` 一致）。
     pub fn snapshot(&self) -> Vec<crate::service::webview_cookies::CookieRecord> {
         self.store
             .lock()
@@ -68,7 +55,6 @@ impl SourceCookieJar {
                 let host = match &cookie.domain {
                     cookie_store::CookieDomain::Suffix(host) => format!(".{host}"),
                     cookie_store::CookieDomain::HostOnly(host) => host.clone(),
-                    // `NotPresent` / `Empty` 没有可归属的域，注入窗口无从下手。
                     _ => return None,
                 };
                 Some(crate::service::webview_cookies::CookieRecord {
@@ -87,23 +73,6 @@ impl SourceCookieJar {
         self.update(url, header, false)
     }
 
-    /// 按**完整作用域**写入一条 cookie（从浏览窗口回收登录态时用）。
-    ///
-    /// 为什么不能复用 [`Self::set`]：那个方法收的是 `Cookie` 头字符串，走
-    /// `CookieStore::parse`，而 `parse` **不解析 `Domain` 属性** ——
-    /// `"a=b; Domain=.example.com; Path=/"` 会把 `Domain=…` 当成值的一部分
-    /// 存进去（实测），cookie 于是被钉成 host-only，只在写入时用的那个 host 上
-    /// 生效。
-    ///
-    /// 这条差异直接表现为「登录窗口里过了 Cloudflare 验证、窗口关掉之后仍然
-    /// 提示未检测到 cf_clearance」：`cf_clearance` 的作用域是 `.pili45.com`，
-    /// 而书源地址是 `https://www.pili45.com` —— host-only 的 `pili45.com`
-    /// cookie **不会**发给 `www.` 子域。
-    ///
-    /// 这里自己构造 `cookie::Cookie` 并调用 `insert_raw`，`Domain` 因此被当作
-    /// 真实作用域处理，与浏览器行为一致。
-    // 8 个参数对应接口本身要表达的语义（名字、值、域、路径、secure、
-    // httpOnly 以及用来算默认域的请求地址），打包成结构体只是把参数换个地方写。
     #[allow(clippy::too_many_arguments)]
     pub fn set_detailed(
         &self,
@@ -117,16 +86,6 @@ impl SourceCookieJar {
     ) -> anyhow::Result<()> {
         let mut builder =
             cookie::Cookie::build((name.to_string(), value.to_string())).path(path.to_string());
-        // **只有带前导点才算域级 cookie**（RFC 6265：`Domain=.example.com` 表示
-        // 整域，不带点表示 host-only）。
-        //
-        // `cookie` crate 的 `.domain("example.com")` 会被 `cookie_store` 存成
-        // `CookieDomain::Suffix("example.com")` —— 也就是**整域**生效。若不加
-        // 判断地把任何域名都塞进去，host-only 会话（只在 `www.` 上有效的登录态）
-        // 会被静默升级成整域，泄漏给所有子域。
-        //
-        // 不设 `.domain()` 时，`cookie_store` 按请求 URL 的主机名自动判为
-        // `HostOnly`，正是想要的效果。
         let trimmed = domain.trim();
         if let Some(suffix) = trimmed.strip_prefix('.') {
             if !suffix.is_empty() {
@@ -153,10 +112,6 @@ impl SourceCookieJar {
         self.update(url, header, true)
     }
 
-    /// 按名字移除该 URL 生效的 cookie。
-    ///
-    /// 面板页用 `document.cookie = 'x=; expires=<过去时间>'` 删除 cookie(退出登录),
-    /// 这类写入必须把条目从 jar 去掉, 否则空值会被当成有效值发给上游。
     pub fn remove(&self, url: &Url, name: &str) -> anyhow::Result<()> {
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = store.clone();
@@ -327,8 +282,6 @@ impl SourceSession {
         self.request_with(client, req, rate, false).await
     }
 
-    /// 字节级请求: 与 [`Self::request`] 相同的限速/串行语义, 但请求体按原始字节
-    /// 发送, 响应体不自动解压。
     pub async fn request_raw(
         &self,
         client: &reqwest::Client,
@@ -345,8 +298,6 @@ impl SourceSession {
         rate: Option<&str>,
         raw: bool,
     ) -> anyhow::Result<super::fetcher::FetchResponse> {
-        // 只有最后一步的发送方式随 `raw` 变化, 限速/串行逻辑完全一致:
-        // 用 `send` 收口, 避免在每条提前返回的分支里重复同一个 if/else。
         macro_rules! send {
             ($client:expr, $req:expr) => {
                 if raw {
@@ -385,13 +336,11 @@ impl SourceSession {
             if starts.len() < limit {
                 break;
             }
-            // 排队期间可以取消：限速窗口可能长达几十秒。
             match crate::cancel::guard(tokio::time::sleep_until(*starts.front().unwrap() + window))
                 .await
             {
                 Ok(()) => {}
                 Err(error) => {
-                    // 没发出去的请求不占窗口，别把后来者顶到窗口外。
                     drop(starts);
                     return Err(error);
                 }
@@ -402,7 +351,6 @@ impl SourceSession {
             drop(starts);
             return send!(client, req);
         }
-        // The guard releases even when a cancellable native request is dropped.
         let response = send!(client, req);
         drop(starts);
         response
@@ -413,9 +361,6 @@ impl SourceSession {
 pub struct SourceHttpContext {
     pub session: Arc<SourceSession>,
     pub client: reqwest::Client,
-    /// 与 `client` 共享同一个 cookie jar, 但**不跟随 3xx**。
-    /// legado 的 `java.get/head/post` 是 `followRedirects(false)` 语义,
-    /// 书源靠读 302 的 `Location` 做两步搜索。见 `http_client::build_source_client_no_redirect`。
     pub client_no_redirect: reqwest::Client,
     pub proxy: Option<String>,
     pub timeout_secs: u64,

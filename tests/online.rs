@@ -1,6 +1,3 @@
-//! The online pipeline against a local HTTP server: search (including a
-//! `java.ajax` field), detail, toc and content. No external network.
-
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
@@ -27,8 +24,6 @@ fn serve() -> (u16, thread::JoinHandle<()>) {
             eprintln!("test server: {path}");
             let (status, content_type, body) = match path.split('?').next().unwrap_or("/") {
                 "/find" => {
-                    // 分类页把 page / key 原样回显，用来证明 `{{page}}` `{{key}}`
-                    // 真的传下去了。
                     let page = path
                         .split("page=")
                         .nth(1)
@@ -77,7 +72,6 @@ fn serve() -> (u16, thread::JoinHandle<()>) {
                     "application/json",
                     r#"{"title":"Ajax Title"}"#.to_string(),
                 ),
-                // 订阅源：列表两页，正文两页。
                 "/feed" => (
                     "200 OK",
                     "text/html; charset=utf-8",
@@ -111,7 +105,6 @@ fn serve() -> (u16, thread::JoinHandle<()>) {
                     "text/html; charset=utf-8",
                     r#"<article><p>Page two</p></article>"#.to_string(),
                 ),
-                // 一份混了三种规则的导入合集。
                 "/collection.json" => (
                     "200 OK",
                     "application/json",
@@ -240,7 +233,6 @@ fn the_rss_pipeline() {
     assert_eq!(second.articles[0].order, 0);
     assert!(second.next_url.is_empty());
 
-    // 裸选择器取文本（与书源正文规则一致）；要 HTML 就在规则里写 `@html`。
     let text = engine.rss_content(&source, &page.articles[0]).unwrap();
     assert_eq!(text, "Body\nPage two");
     drop(server);
@@ -270,7 +262,6 @@ fn a_share_link_is_downloaded_and_split() {
     assert_eq!(imported.book_sources.len(), 1);
     assert_eq!(imported.rss_sources.len(), 1);
     assert_eq!(imported.replace_rules.len(), 1);
-    // 未知字段必须原样活着回去
     assert_eq!(imported.book_sources[0]["bookSourceName"], "A");
     drop(server);
 }
@@ -295,21 +286,17 @@ fn an_explore_category_can_page() {
     .unwrap();
     let category = format!("http://127.0.0.1:{port}/find?page={{{{page}}}}");
 
-    // 翻页：`{{page}}` 换成了实际页码。
     for page in 1..=3 {
         let books = engine.explore_page(&source, &category, "", page).unwrap();
         assert_eq!(books[0].author, format!("page {page}"));
         assert_eq!(books[0].book_url, format!("http://127.0.0.1:{port}/book/1"));
     }
 
-    // {{key}} 也真的传下去了
     let keyed = format!("http://127.0.0.1:{port}/find?page={{{{page}}}}&q={{{{key}}}}");
     let searched = engine.explore_page(&source, &keyed, "书", 2).unwrap();
-    // `{{key}}` 与手机端一致：先按 UTF-8 百分号编码再拼进地址。
     assert_eq!(urlencoding::decode(&searched[0].name).unwrap(), "书");
     assert_eq!(searched[0].author, "page 2");
 
-    // 老入口固定第一页（向后兼容）。
     let books = engine.explore(&source, &category).unwrap();
     assert_eq!(books[0].author, "page 1");
     drop(server);
@@ -347,7 +334,6 @@ fn a_json_feed_uses_the_same_rules() {
     );
     assert_eq!(page.articles[0].pub_date.as_deref(), Some("2024-01-01"));
     assert_eq!(page.articles[1].description.as_deref(), Some("S2"));
-    // JSON 里没有 pubDate 字段的条目留空，不该报错
     assert_eq!(page.articles[1].pub_date, None);
     drop(server);
 }
@@ -414,7 +400,6 @@ fn one_handle_answers_several_threads() {
         })
         .collect();
 
-    // 每个线程拿到的是**自己**的答案：返回值按线程各存一份。
     for handle in handles {
         let (key, text) = handle.join().unwrap();
         let books: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
@@ -425,8 +410,6 @@ fn one_handle_answers_several_threads() {
     drop(server);
 }
 
-/// 一个按脚本应答的迷你服务器：handler 收到 (第几次请求, 路径)，返回完整响应。
-/// 用来测超时、退避、限速这类"时间"行为。
 fn serve_custom<F>(handler: F) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>)
 where
     F: Fn(usize, &str) -> String + Send + 'static,
@@ -467,8 +450,6 @@ fn html_response(body: &str) -> String {
 
 #[test]
 fn timeout_secs_is_actually_honoured() {
-    // 服务器读完请求就装死。以前 `timeoutSecs` 被 `max(60, …)` 吃掉，
-    // 设成 2 秒实际要等 60 秒。
     let (port, _) = serve_custom(|_, _| {
         thread::sleep(std::time::Duration::from_secs(5));
         String::new()
@@ -533,7 +514,6 @@ fn a_429_retry_after_is_honoured() {
 fn a_source_rate_limit_applies_to_engine_requests() {
     let (port, count) =
         serve_custom(|_, _| html_response(r#"<div class="row"><a href="/book/1">One</a></div>"#));
-    // `concurrentRate: "1/300"` = 每 300ms 只放一个请求。
     let source: BookSource = serde_json::from_str(&format!(
         r##"{{"bookSourceName":"rated","bookSourceUrl":"http://127.0.0.1:{port}",
              "concurrentRate":"1/300",
@@ -554,7 +534,6 @@ fn a_source_rate_limit_applies_to_engine_requests() {
     }
     let elapsed = started.elapsed();
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
-    // 第 1 个立刻发，第 2 个等 ~300ms，第 3 个再等 ~300ms。
     assert!(
         elapsed >= std::time::Duration::from_millis(550),
         "three requests in {elapsed:?}: the rate limit was not applied"

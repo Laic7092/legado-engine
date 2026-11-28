@@ -36,27 +36,15 @@ struct ParsedSelector {
 }
 
 pub fn parse_document(html: &str) -> Html {
-    // 片段兜底: HTML5 解析器会丢弃「没有表格/列表上下文」的孤立标签 ——
-    // `<tr><td>…` / `<td>…` / `<li>…` 直接交给 `parse_document` 后这些元素
-    // 全都不在树里(内部内容会被提到 body 下), 元素级 `select('td a')` /
-    // `select('tr')` 因此恒为空。书源脚本把元素 innerHtml 交给宿主选择器引擎
-    // 时正是这种形态(元素列表规则交回表格行), 这里按首个标签补上祖先上下文。
     match wrap_bare_fragment(html) {
         Some(wrapped) => Html::parse_document(&wrapped),
         None => Html::parse_document(html),
     }
 }
 
-/// `parse_document` 为裸片段补上下文时打在祖先上的标记属性。
 const FRAGMENT_WRAP_ATTR: &str = "data-reader-fragment-wrap";
-/// 补上去的祖先容器数量(具体标签见 [`wrap_bare_fragment`])。
 const FRAGMENT_WRAP_DEPTH: usize = 3;
 
-/// `parse_document` 解析出的 body 的**原始顶层元素**。
-///
-/// 普通文档就是 `body > *`; 裸片段补过上下文时, 要跳过补上的 `table`/`tbody`/
-/// `tr` 这类祖先, 回到片段自己的那一层 —— 否则 `bookList` 交出一串 `<tr>` 时
-/// 只会看到一个 `table`。
 pub fn document_top_elements(doc: &Html) -> Vec<ElementRef<'_>> {
     static BODY: OnceLock<Option<Selector>> = OnceLock::new();
     let Some(selector) = BODY.get_or_init(|| Selector::parse("body").ok()).as_ref() else {
@@ -86,13 +74,8 @@ pub fn document_top_elements(doc: &Html) -> Vec<ElementRef<'_>> {
     current
 }
 
-/// 给裸片段补上 HTML5 要求的祖先上下文; 不需要补(或认不出首个标签)时返回 None。
-///
-/// 只处理「解析器会丢弃」的那几类标签, 其余片段保持原样由调用方处理 ——
-/// 过度包装会改变选择器语义(`div > p` 之类)。
 fn wrap_bare_fragment(fragment: &str) -> Option<String> {
     let tag = first_tag_name(fragment)?;
-    // 完整文档不补(`<html>` / `<body>` 开头时首标签也不在这里)。
     let (prefix, suffix): (&str, &str) = match tag.as_str() {
         "tr" => (
             "<table data-reader-fragment-wrap=\"tr\"><tbody>",
@@ -121,7 +104,6 @@ fn wrap_bare_fragment(fragment: &str) -> Option<String> {
     Some(format!("{prefix}{fragment}{suffix}"))
 }
 
-/// 片段里第一个开始标签的名字(小写); 跳过注释/doctype/空白。
 fn first_tag_name(fragment: &str) -> Option<String> {
     let mut rest = fragment.trim_start();
     loop {
@@ -150,17 +132,9 @@ fn first_tag_name(fragment: &str) -> Option<String> {
     }
 }
 
-/// Convert Legado selector format to CSS selector
-/// Legado formats:
-/// - class.xxx yyy zzz → .xxx.yyy.zzz (multiple classes on one element)
-/// - class.xxx or .xxx → .xxx
-/// - tag.xxx → xxx (tag name)
-/// - id.xxx or #xxx → #xxx
-/// - tag.xxx@tag.yyy → nested selectors (split by @)
 fn legado_to_css(selector: &str) -> String {
     let selector = selector.trim();
 
-    // Handle special "class." prefix - multiple classes separated by space
     if let Some(rest) = selector.strip_prefix("class.") {
         let classes: Vec<&str> = rest.split_whitespace().collect();
         if classes.len() > 1 {
@@ -170,17 +144,14 @@ fn legado_to_css(selector: &str) -> String {
         }
     }
 
-    // Handle id. prefix
     if let Some(rest) = selector.strip_prefix("id.") {
         return format!("#{rest}");
     }
 
-    // Handle tag. prefix
     if let Some(rest) = selector.strip_prefix("tag.") {
         return rest.to_string();
     }
 
-    // Already CSS selector format (index will be stripped in parse_selector_with_index)
     if selector.starts_with('.') {
         return selector.to_string();
     }
@@ -355,14 +326,6 @@ fn select_css_from_element<'a>(el: ElementRef<'a>, css_selector: &str) -> Vec<El
         return Vec::new();
     };
 
-    // JSoup 的 `Element.select(...)` **把元素自身也算进匹配集**：它的
-    // `Collector.collect` 从 root 开始遍历并在第一步就测 root；W3C 的
-    // `querySelectorAll` / `scraper` 的 `ElementRef::select` 则跳过自身。
-    //
-    // 书源把这一点当常规写法用，最典型的是目录规则
-    // `class.zjlb@class.lb@ul@li`：`<ul class="lb fk">` 里面直接就是 `<li>`，
-    // 并没有嵌套的 `<ul>`，第二步 `@ul` 靠的正是「自身也匹配」。少了这一步，
-    // 目录恒为 0 条（手机端能读、桌面端没有章节）。
     let mut matches: Vec<ElementRef<'a>> = if sel.matches(&el) {
         vec![el]
     } else {
@@ -382,48 +345,25 @@ fn select_css_plain<'a>(doc: &'a Html, css_selector: &str) -> Vec<ElementRef<'a>
     doc.select(&sel).collect()
 }
 
-/// JSoup 专有伪类：`scraper` 不支持，但书源大量使用。
-///
-/// 参考 JSoup `Selector` 文档。这里只列**需要后置过滤**的那些 —— 标准 CSS
-/// 伪类（`:nth-child` / `:first-child` / `:not` / `:has` / `:is`）交给 `scraper`
-/// 原生处理，语义已经一致。
 #[derive(Clone, Debug, PartialEq)]
 enum JsoupFilter {
-    /// `:eq(n)` —— 在**同级元素**中的序号等于 n（0 基，JSoup 语义）。
     Eq(i32),
-    /// `:gt(n)` —— 同级序号大于 n。
     Gt(i32),
-    /// `:lt(n)` —— 同级序号小于 n。
     Lt(i32),
-    /// `:first` / `:last` —— 结果集首/尾（JSoup 把这两个当作 `:eq(0)` / `:eq(-1)`
-    /// 的同义写法，但作用在**结果集**上）。
     First,
     Last,
-    /// `:contains(text)` —— 元素自身或后代的**规范化**文本包含 text（忽略大小写）。
     Contains(String),
-    /// `:containsOwn(text)` —— 只看元素自身的直接文本。
     ContainsOwn(String),
-    /// `:containsData(text)` —— script/style 等数据节点内容。
     ContainsData(String),
-    /// `:containsWholeText(text)` —— 未规范化的整段文本，大小写敏感。
     ContainsWholeText(String),
-    /// `:containsWholeOwnText(text)` —— 未规范化的自身文本，大小写敏感。
     ContainsWholeOwnText(String),
-    /// `:matches(regex)` —— 规范化文本匹配正则。
     Matches(String),
-    /// `:matchesOwn(regex)` —— 自身文本匹配正则。
     MatchesOwn(String),
-    /// `:matchesWholeText(regex)` —— 未规范化整段文本匹配正则。
     MatchesWholeText(String),
-    /// `:matchesWholeOwnText(regex)` —— 未规范化自身文本匹配正则。
     MatchesWholeOwnText(String),
-    /// `:empty` —— 没有元素子节点且无有效文本。
     Empty,
 }
 
-/// 把选择器拆成「`scraper` 可解析的基础部分」+「需要自己过滤的伪类列表」。
-///
-/// 返回 `None` 表示没有 JSoup 专有伪类，调用方走原生路径（零开销）。
 fn split_jsoup_pseudos(selector: &str) -> Option<(String, Vec<JsoupFilter>)> {
     let bytes = selector.as_bytes();
     let mut base = String::with_capacity(selector.len());
@@ -432,7 +372,6 @@ fn split_jsoup_pseudos(selector: &str) -> Option<(String, Vec<JsoupFilter>)> {
     let mut changed = false;
 
     while i < selector.len() {
-        // 跳过属性选择器 `[...]`：里面的冒号不是伪类（如 [property=og:novel:x]）。
         if bytes[i] == b'[' {
             let mut depth = 0i32;
             while i < selector.len() {
@@ -448,8 +387,6 @@ fn split_jsoup_pseudos(selector: &str) -> Option<(String, Vec<JsoupFilter>)> {
                     }
                     _ => {}
                 }
-                // 必须按**字符**推进:选择器里可能含多字节字符(如中文属性值),
-                // 用字节 `i += 1` 会切在字符中间并 panic。
                 let ch = selector[i..].chars().next().unwrap();
                 base.push(ch);
                 i += ch.len_utf8();
@@ -496,7 +433,6 @@ fn split_jsoup_pseudos(selector: &str) -> Option<(String, Vec<JsoupFilter>)> {
                 i += consumed;
             }
             None => {
-                // 标准伪类（:nth-child / :not / :has / :is 等）原样保留给 scraper。
                 base.push_str(&rest[..consumed]);
                 i += consumed;
                 let _ = has_arg;
@@ -510,10 +446,9 @@ fn split_jsoup_pseudos(selector: &str) -> Option<(String, Vec<JsoupFilter>)> {
     Some((base, filters))
 }
 
-/// 解析 `:name(arg)` / `:name`，返回 (名字, 参数, 消耗字节数, 是否有参数)。
 fn parse_pseudo(rest: &str) -> Option<(String, String, usize, bool)> {
     let mut chars = rest.char_indices();
-    chars.next()?; // ':'
+    chars.next()?;
     let mut name = String::new();
     let mut end = 0;
     for (idx, ch) in chars {
@@ -531,7 +466,6 @@ fn parse_pseudo(rest: &str) -> Option<(String, String, usize, bool)> {
     if !after.starts_with('(') {
         return Some((name, String::new(), end, false));
     }
-    // 找配对的右括号（支持嵌套与转义）。
     let mut depth = 0i32;
     let mut escaped = false;
     let mut arg = String::new();
@@ -572,17 +506,13 @@ fn parse_int_arg(arg: &str) -> Option<i32> {
     arg.trim().parse::<i32>().ok()
 }
 
-/// JSoup 允许在文本参数里用 `\(` `\)` 转义括号。
 fn unescape_pseudo_text(arg: &str) -> String {
     arg.replace("\\(", "(").replace("\\)", ")")
 }
 
-/// 依次应用 JSoup 伪类过滤。
 fn apply_jsoup_filters<'a>(matches: &mut Vec<ElementRef<'a>>, filters: &[JsoupFilter]) {
     for filter in filters {
         match filter {
-            // `:eq/:gt/:lt` 在 JSoup 里看的是**同级序号**（sibling index），
-            // 不是结果集下标。这一点很容易搞错：`td:eq(0)` 是"每行的第一个 td"。
             JsoupFilter::Eq(n) => {
                 matches.retain(|el| eq_matches(el, *n));
             }
@@ -662,7 +592,6 @@ fn apply_jsoup_filters<'a>(matches: &mut Vec<ElementRef<'a>>, filters: &[JsoupFi
     }
 }
 
-/// `:eq(n)` 判定。JSoup 的 `:eq(-1)` 表示倒数第一个同级元素。
 fn eq_matches(el: &ElementRef, n: i32) -> bool {
     let index = sibling_index(el) as i32;
     if n >= 0 {
@@ -678,7 +607,6 @@ fn eq_matches(el: &ElementRef, n: i32) -> bool {
     index == total + n
 }
 
-/// 元素在父节点中的元素序号(0 基)。无父节点时为 0。
 fn sibling_index(el: &ElementRef) -> usize {
     let Some(parent) = el.parent().and_then(ElementRef::wrap) else {
         return 0;
@@ -690,12 +618,10 @@ fn sibling_index(el: &ElementRef) -> usize {
         .unwrap_or(0)
 }
 
-/// 元素及其后代的全部文本（JSoup `Element.text()` 语义：空白规范化）。
 fn full_text(el: &ElementRef) -> String {
     normalize_ws(&el.text().collect::<String>())
 }
 
-/// 把连续空白折叠成单个空格并去掉首尾空白。
 fn normalize_ws(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_space = false;
@@ -717,8 +643,6 @@ fn parse_css_selector(selector: &str) -> Option<Selector> {
     if let Ok(parsed) = Selector::parse(selector) {
         return Some(parsed);
     }
-    // Jsoup accepts values such as [property=og:novel:book_name] without
-    // quotes. Quote these values before handing the selector to scraper.
     static ATTR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = ATTR.get_or_init(|| {
         regex::Regex::new(r#"(\[[^\]\s=~|^$*]+[~|^$*]?=)([^"'\]\s]+)(\])"#).unwrap()
@@ -877,7 +801,6 @@ fn expand_range(len: usize, start: Option<i32>, end: Option<i32>, step: i32) -> 
     indices
 }
 
-/// Select elements with Legado rule syntax
 pub fn select_list<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
     let selector = selector.trim();
     if split_top_level(selector, &["&&", "||", "%%"])
@@ -890,11 +813,6 @@ pub fn select_list<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
     let Some(first) = parts.first() else {
         return vec![];
     };
-    // 空选择器 = "当前元素自身"（legado `element.select("")` 返回元素自身）。
-    //
-    // 调用方**只在规则里还有提取器时**才该走到这里（`select_text_list` 把
-    // `@href` 拆成 selector="" + extractor="href" 后传空串进来）。完全空的规则
-    // 由调用方提前拦掉 —— 否则 `nextTocUrl` 未配置时传空串会凭空产出元素内容。
     let mut matches = if first.trim().is_empty() {
         fragment_root(doc).into_iter().collect()
     } else {
@@ -910,15 +828,6 @@ pub fn select_list<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
     matches
 }
 
-/// 片段文档的"根元素"：`body` 恰好只有一个元素子节点时返回它。
-///
-/// `parse_document` 会把任意 HTML 片段包成 `html > body > 片段`。当调用方交进来
-/// 的是**单个元素**的 outerHtml（字段级规则就是这么做的），body 的唯一元素子节点
-/// 就是"当前元素"。文档级规则的原点因此不是 `html`，而是这个元素 —— 对齐 legado
-/// `element.select("")` 返回元素自身的语义。
-///
-/// 完整页面（body 有多个子节点）返回 `None`：那种情况下不存在"当前元素"，
-/// 与 legado 里根 document 没有 `href` 一致，避免凭空返回第一个 div。
 fn fragment_root(doc: &Html) -> Option<ElementRef<'_>> {
     let body_sel = Selector::parse("body").ok()?;
     let body = doc.select(&body_sel).next()?;
@@ -930,7 +839,6 @@ fn fragment_root(doc: &Html) -> Option<ElementRef<'_>> {
     Some(first)
 }
 
-/// Handle list combination operators
 fn select_with_combination<'a>(doc: &'a Html, rule: &str) -> Vec<ElementRef<'a>> {
     let split = split_top_level(rule, &["&&", "||", "%%"]);
     let rules = split.parts;
@@ -974,7 +882,6 @@ fn select_with_combination<'a>(doc: &'a Html, rule: &str) -> Vec<ElementRef<'a>>
     result
 }
 
-/// Extract text from element with various Legado extractors
 pub fn extract_text(el: &ElementRef, extractor: &str) -> Option<String> {
     let extractor = extractor.trim();
 
@@ -1026,11 +933,8 @@ pub fn extract_text(el: &ElementRef, extractor: &str) -> Option<String> {
     }
 }
 
-/// legado `AnalyzeByJSoup.kt` 的 `@html` 语义: 先移除 `script` / `style` 再取 outerHtml。
-/// 正文 HTML 会直通前端渲染, 不移除会让 `<style>` 污染阅读器样式、`<script>` 干扰插件替换。
 fn element_outer_html_without_scripts(el: &ElementRef) -> String {
     let original = el.html();
-    // 绝大多数正文没有 script/style, 直接返回, 不必重建树
     if !original.contains("<script") && !original.contains("<style") {
         return original;
     }
@@ -1051,7 +955,6 @@ fn element_outer_html_without_scripts(el: &ElementRef) -> String {
             node.detach();
         }
     }
-    // parse_fragment 会额外包一层根元素, 取其 inner_html 即为原始 outerHtml 去掉 script/style
     tree.root()
         .first_child()
         .and_then(ElementRef::wrap)
@@ -1068,7 +971,6 @@ fn parse_attr_extractor(extractor: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Get all text nodes from an element, preserving structure
 fn get_text_nodes(el: &ElementRef) -> String {
     let mut texts = Vec::new();
     collect_text_nodes(*el, &mut texts);
@@ -1122,15 +1024,6 @@ pub fn select_text_from_element(el: &ElementRef, rule: &str) -> Option<String> {
         .find_map(|current| extract_text(&current, "text"))
 }
 
-/// Select all matching elements and collect their text, joined by newlines.
-///
-/// 多级链式(`class.pic.0@tag.img@src`)必须**逐级下钻**: 把 `@` 后的整段当成
-/// "一个提取器"会让多级规则取不到值（详情页
-/// `coverUrl = {{@@class.pic.0@tag.img@src}}` 恒为空; 列表页走 element 级求值,
-/// 不受影响）。
-///
-/// 无提取器的单段规则(`class.content`)保持原有 `textNodes` 语义: 文本节点按
-/// **换行**拼接, 正文段落靠它保留换行, 不能退化成空格拼接。
 pub fn select_all_text(doc: &Html, rule: &str) -> Option<String> {
     let parts = split_top_level(rule, &["@"]).parts;
     if parts.is_empty() {
@@ -1138,7 +1031,6 @@ pub fn select_all_text(doc: &Html, rule: &str) -> Option<String> {
     }
 
     let first_part = parts[0].trim();
-    // 空选择器 = 当前元素自身，但仅当后面跟着提取器时（`@href` / `@text`）。
     let roots: Vec<ElementRef<'_>> = if first_part.is_empty() && parts.len() > 1 {
         fragment_root(doc).into_iter().collect()
     } else {
@@ -1174,8 +1066,6 @@ pub fn select_all_text(doc: &Html, rule: &str) -> Option<String> {
     Some(all_texts.join("\n"))
 }
 
-/// 逐级下钻 `sel@sel@...@末段`。末段先按提取器解释(`text` / `href` / `src` …),
-/// 解释不通再当选择器取其文本 —— 与原实现的两段语义一致, 只是中间层可以有多级。
 fn collect_chain_texts(el: ElementRef<'_>, parts: &[String], out: &mut Vec<String>) {
     let Some(last) = parts.last() else { return };
     let mut current = vec![el];
@@ -1248,17 +1138,14 @@ pub fn select_text_list(doc: &Html, rule: &str) -> Vec<String> {
         return result;
     }
 
-    // Handle rule chaining with @@
     if rule.contains("@@") {
         let rules: Vec<&str> = rule.split("@@").collect();
         if rules.is_empty() {
             return vec![];
         }
 
-        // Start with first rule - get all matching texts
         let mut current_texts = select_text_list(doc, rules[0]);
 
-        // Apply subsequent rules
         for r in rules.iter().skip(1) {
             if current_texts.is_empty() {
                 break;
@@ -1287,8 +1174,6 @@ pub fn select_text_list(doc: &Html, rule: &str) -> Vec<String> {
     } else {
         (parts[0].clone(), "text")
     };
-    // 完全空的规则直接返回空：不能交给 `select_list`，那里空选择器表示"当前元素
-    // 自身"（`@href` 的形态），会让空规则凭空产出元素内容。
     if selector.trim().is_empty() && parts.len() == 1 {
         return vec![];
     }
@@ -1298,13 +1183,6 @@ pub fn select_text_list(doc: &Html, rule: &str) -> Vec<String> {
         .collect()
 }
 
-/// XPath support using sxd-xpath
-/// 把 legado/JsoupXpath 的 `...::text`、`...::ownText`、`...::html` 等轴扩展
-/// 拆成 (XPath 路径, 提取器)。返回的路径可供标准 XPath 1.0 解析。
-/// `pub` 供 rule_engine 的节点级 XPath 求值复用。
-/// legado/JsoupXpath 的轴扩展提取器集合。`split_xpath_axis` 只认这些名字,
-/// 避免把标准 XPath 1.0 轴(`child::span` / `parent::node` / `descendant::div`
-/// 等)误当成提取器拆掉, 破坏合法 XPath 语义。
 const LEGADO_XPATH_EXTRACTORS: &[&str] = &[
     "text",
     "ownText",
@@ -1315,8 +1193,6 @@ const LEGADO_XPATH_EXTRACTORS: &[&str] = &[
     "node",
 ];
 
-/// 标准 XPath 1.0 轴名集合。`::` 前是这些名字时, `::word` 是轴限定(node-test),
-/// 不是 legado 提取器, 不应拆分(如 `child::span` / `parent::node`)。
 const XPATH_AXIS_NAMES: &[&str] = &[
     "ancestor",
     "ancestor-or-self",
@@ -1334,13 +1210,7 @@ const XPATH_AXIS_NAMES: &[&str] = &[
 ];
 
 pub fn split_xpath_axis(xpath: &str) -> (String, Option<&str>) {
-    // 形如 `//div[@class='x']::text` → 路径 + 提取器 `text`
-    // 注意避开 XPath 合法语法中的 `::`(轴限定, 如 `child::span`):
-    // 只在末尾 `::word` 且 word 属于 legado 已知提取器集合、且 `::` 前不是
-    // 标准 XPath 轴名时, 才拆分。后者用于消歧 `parent::node` 这种 `::` 前
-    // 是轴名的情况(node 既是 legado 提取器又是 XPath 节点测试)。
     let trimmed = xpath.trim();
-    // 匹配末尾 `::extractor`(extractor 为字母)
     let len = trimmed.len();
     let bytes = trimmed.as_bytes();
     let mut start = len;
@@ -1351,7 +1221,6 @@ pub fn split_xpath_axis(xpath: &str) -> (String, Option<&str>) {
             break;
         }
     }
-    // 左边必须是 `::`
     if start < 2 {
         return (trimmed.to_string(), None);
     }
@@ -1360,12 +1229,9 @@ pub fn split_xpath_axis(xpath: &str) -> (String, Option<&str>) {
         return (trimmed.to_string(), None);
     }
     let extractor = &trimmed[start..];
-    // 只接受 legado 已知提取器; 否则视为标准 XPath 轴, 原样返回。
     if !LEGADO_XPATH_EXTRACTORS.contains(&extractor) {
         return (trimmed.to_string(), None);
     }
-    // `::` 前是标准 XPath 轴名 → 这是轴限定(node-test), 不是 legado 提取器。
-    // 取 `::` 前最后一段(按 `/` 分割)判断轴名。
     let before = left[..left.len() - 2].trim_end();
     let last_segment = before.rsplit('/').next().unwrap_or(before);
     if XPATH_AXIS_NAMES.contains(&last_segment) {
@@ -1375,8 +1241,6 @@ pub fn split_xpath_axis(xpath: &str) -> (String, Option<&str>) {
     (path, Some(extractor))
 }
 
-/// 递归把 sxd_xpath 节点序列化为 HTML 字符串(供 `::html` / `::outerHtml`)
-/// 递归序列化 sxd 节点为 HTML 字符串(含外层标签)。
 fn node_to_html_inner(node: sxd_xpath::nodeset::Node<'_>, text: &mut String) {
     use sxd_xpath::nodeset::Node;
     match node {
@@ -1396,7 +1260,6 @@ fn node_to_html_inner(node: sxd_xpath::nodeset::Node<'_>, text: &mut String) {
             for child in el.children() {
                 use sxd_document::dom::ChildOfElement;
                 match child {
-                    // 子元素 → 递归
                     ChildOfElement::Element(e) => {
                         node_to_html_inner(Node::Element(e), text);
                     }
@@ -1446,15 +1309,12 @@ fn node_to_html_inner(node: sxd_xpath::nodeset::Node<'_>, text: &mut String) {
     }
 }
 
-/// 序列化节点为 outer HTML(含外层标签)。
 fn node_to_html(node: &sxd_xpath::nodeset::Node<'_>) -> String {
     let mut out = String::new();
     node_to_html_inner(*node, &mut out);
     out
 }
 
-/// 序列化节点的子节点(inner HTML), 不含外层标签本身。
-/// Legado 中 `::html` 返回 inner HTML, `::outerHtml` 返回含外层标签的完整序列化。
 fn node_inner_html(node: &sxd_xpath::nodeset::Node<'_>) -> String {
     let mut out = String::new();
     for child in node.children() {
@@ -1463,11 +1323,9 @@ fn node_inner_html(node: &sxd_xpath::nodeset::Node<'_>) -> String {
     out
 }
 
-/// 从 sxd 节点按提取器取出文本/html。提取器为 legado/JsoupXpath 轴扩展名。
 pub fn node_extract(node: &sxd_xpath::nodeset::Node<'_>, extractor: &str) -> Option<String> {
     use sxd_xpath::nodeset::Node;
     match extractor {
-        // ::text / ::textNodes / ::allText / ::node → 元素树文本
         "text" | "textNodes" | "allText" | "node" => {
             let v = node.string_value();
             if v.trim().is_empty() {
@@ -1476,7 +1334,6 @@ pub fn node_extract(node: &sxd_xpath::nodeset::Node<'_>, extractor: &str) -> Opt
                 Some(v)
             }
         }
-        // ::ownText → 仅直接文本子节点
         "ownText" => {
             let mut own = String::new();
             for child in node.children() {
@@ -1492,7 +1349,6 @@ pub fn node_extract(node: &sxd_xpath::nodeset::Node<'_>, extractor: &str) -> Opt
                 Some(v)
             }
         }
-        // ::html → inner HTML (子节点序列化, 不含外层标签)
         "html" => {
             let v = node_inner_html(node);
             if v.trim().is_empty() {
@@ -1501,7 +1357,6 @@ pub fn node_extract(node: &sxd_xpath::nodeset::Node<'_>, extractor: &str) -> Opt
                 Some(v)
             }
         }
-        // ::outerHtml → outer HTML (含外层标签)
         "outerHtml" => {
             let v = node_to_html(node);
             if v.trim().is_empty() {
@@ -1514,21 +1369,6 @@ pub fn node_extract(node: &sxd_xpath::nodeset::Node<'_>, extractor: &str) -> Opt
     }
 }
 
-/// 把 HTML 转成 `sxd_document`(XML 解析器)能吃的良构文档, 供 XPath 求值。
-///
-/// `sxd_document` 是**严格 XML** 解析器, 而真实的书源页面几乎都不是良构 XML:
-/// 未闭合的 `<br>`/`<img>`/`<meta>`、重复属性、未加引号的属性值、裸 `&`、
-/// `<script>` 里的 `<` 与 `&&`……直接喂原始 HTML 会整份解析失败返回空,
-/// 结果就是「XPath 写法的发现页/目录规则一条都取不到」。
-///
-/// 正确做法是先按 HTML5 规则建 DOM(`scraper`/html5ever, 与 CSS 路径同一棵树),
-/// 再序列化成良构 XML。这一步与 legado 的行为对齐: 手机端用的是
-/// `org.jsoup` + `jsoupXpath`, 同样先把 HTML 解析成 DOM 再跑 XPath。
-///
-/// 两点细节:
-/// - 同名属性(如 `src` 与 `srcset` 之外还有重复的 `alt`)在 XML 里非法,
-///   `scraper` 的 `attrs()` 迭代器会重复吐同一个键, 必须按名去重;
-/// - 非法属性名(数字开头等)整条丢弃, 宁可少一个属性也不要让整份文档解析失败。
 pub fn html_to_xml(html: &str) -> String {
     const VOID: &[&str] = &[
         "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
@@ -1636,8 +1476,6 @@ pub fn select_xpath(html: &str, xpath: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// 多级链式(`class.pic.0@tag.img@src`)必须逐级下钻后取末段提取器:
-    /// `@` 之后整段当成"单个提取器"时多级规则恒为空（详情页无封面）。
     #[test]
     fn test_select_all_text_multi_level_chain() {
         let doc = parse_document(
@@ -1653,8 +1491,6 @@ mod tests {
         );
     }
 
-    /// 无提取器的单段规则保持 `textNodes` 语义: 文本节点按换行拼接
-    /// (正文段落靠它保留换行)。
     #[test]
     fn test_select_all_text_single_rule_keeps_text_nodes_newlines() {
         let doc = parse_document(
@@ -1747,39 +1583,30 @@ mod tests {
 
     #[test]
     fn test_xpath_axis_extensions() {
-        // legado/JsoupXpath 轴扩展: `//div::text`、`::ownText`、`::html`
         let html = r#"<root><div class="x"><span>hello</span> <b>world</b></div><div class="y">seed</div></root>"#;
 
-        // ::text → 元素树文本
         assert_eq!(
             select_xpath(html, "//div[@class='x']::text"),
             vec!["hello world".to_string()]
         );
-        // 无提取器 → 路径直接原样
         assert_eq!(
             select_xpath(html, "//div[@class='y']"),
             vec!["seed".to_string()]
         );
-        // ::html → 序列化
         let got_html = select_xpath(html, "//div[@class='x']::html");
         assert_eq!(got_html.len(), 1);
         assert!(got_html[0].contains("hello"));
         assert!(got_html[0].contains("<span>"));
-        // ::ownText → 该 div 的直接文本只有空白(子元素都被更深层包裹), 允许为空
         let own = select_xpath(html, "//div[@class='y']::ownText");
         assert_eq!(own, vec!["seed".to_string()]);
     }
 
     #[test]
     fn test_split_xpath_axis_leaves_standard_xpath_axis_intact() {
-        // 标准 XPath 1.0 轴(child::span / parent::node / descendant::div)
-        // 不能被当成 legado 提取器拆掉, 否则路径被截断、解析失败。
         assert_eq!(
             split_xpath_axis("//div/child::span"),
             ("//div/child::span".to_string(), None)
         );
-        // parent::node 中 node 既是 legado 提取器又是 XPath 节点测试,
-        // 但 `::` 前是轴名 parent → 不拆
         assert_eq!(
             split_xpath_axis("//a/parent::node"),
             ("//a/parent::node".to_string(), None)
@@ -1800,12 +1627,10 @@ mod tests {
             split_xpath_axis("//div/self::node"),
             ("//div/self::node".to_string(), None)
         );
-        // 末尾不是已知提取器名 → 不拆
         assert_eq!(
             split_xpath_axis("//div::notARealExtractor"),
             ("//div::notARealExtractor".to_string(), None)
         );
-        // 已知提取器仍正常拆分(`::` 前不是轴名)
         assert_eq!(
             split_xpath_axis("//div[@class='x']::text"),
             ("//div[@class='x']".to_string(), Some("text"))
@@ -1830,23 +1655,19 @@ mod tests {
             split_xpath_axis("//div::textNodes"),
             ("//div".to_string(), Some("textNodes"))
         );
-        // `::` 前是 div(非轴名) → 拆成提取器 node
         assert_eq!(
             split_xpath_axis("//div::node"),
             ("//div".to_string(), Some("node"))
         );
-        // 无 :: → 原样
         assert_eq!(
             split_xpath_axis("//div/span"),
             ("//div/span".to_string(), None)
         );
-        // 无内容
         assert_eq!(split_xpath_axis(""), ("".to_string(), None));
     }
 
     #[test]
     fn select_xpath_html_extractor_returns_inner_html() {
-        // ::html 应返回 inner HTML(子节点序列化), 不含外层 div 标签
         let html = r#"<div><p>hello</p><span>world</span></div>"#;
         let result = select_xpath(html, "//div::html");
         assert_eq!(result.len(), 1);
@@ -1855,14 +1676,12 @@ mod tests {
 
     #[test]
     fn select_xpath_outer_html_extractor_returns_outer_html() {
-        // ::outerHtml 应返回含外层标签的完整序列化
         let html = r#"<div><p>hello</p></div>"#;
         let result = select_xpath(html, "//div::outerHtml");
         assert_eq!(result.len(), 1);
         assert_eq!(result[0], "<div><p>hello</p></div>");
     }
 
-    /// legado `@html`: 取 outerHtml 但先移除 script/style(AnalyzeByJSoup.kt:260-267)。
     #[test]
     fn html_extractor_removes_script_and_style() {
         let doc = Html::parse_document(
@@ -1876,7 +1695,6 @@ mod tests {
         let html = extract_text(&el, "html").unwrap();
         assert_eq!(html, r#"<div class="con"><p>正文</p></div>"#);
 
-        // `@all` 保持 legado 语义: 不移除任何内容
         let all = extract_text(&el, "all").unwrap();
         assert!(all.contains("<script>"));
         assert!(all.contains("<style>"));

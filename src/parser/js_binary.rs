@@ -50,7 +50,6 @@ pub fn run(operation: &str, payload: &Value) -> anyhow::Result<Value> {
         "base64Encode" => Ok(json!(
             base64::engine::general_purpose::STANDARD.encode(bytes(&payload["data"])?)
         )),
-        // 与 java.base64Decode 一样按 Android/hutool 语义容忍缺省补位。
         "base64Decode" => Ok(output(super::js::decode_base64_lenient(text("text"))?)),
         "digest" => {
             let data = bytes(&payload["data"])?;
@@ -66,22 +65,9 @@ pub fn run(operation: &str, payload: &Value) -> anyhow::Result<Value> {
             };
             Ok(output(digest))
         }
-        // `Packages.javax.crypto.Mac.getInstance(alg).doFinal(bytes)`：返回原始
-        // 字节而非十六进制。一类书源用它做签名（`HmacSHA256` / `HmacSHA1`），
-        // 再把结果 hex/base64 化拼进请求头。此前 `javax.crypto` 下没有 `Mac`，
-        // 脚本第一行就是 `cannot read property 'getInstance' of undefined`，
-        // 整个搜索 URL 拼不出来 —— 表现为「搜索 0 条」。
-        // `Packages.javax.crypto.Mac.getInstance(alg).doFinal(bytes)`：返回原始
-        // 字节而非十六进制。一类书源用它做签名（`HmacSHA256` 等），再把结果
-        // hex/base64 化拼进请求头。此前 `javax.crypto` 下没有 `Mac`，
-        // 脚本第一行就是 `cannot read property 'getInstance' of undefined`，
-        // 整个搜索 URL 拼不出来 —— 表现为「搜索 0 条」。
         "mac" => {
             let data = bytes(&payload["data"])?;
             let key = bytes(&payload["key"])?;
-            // 复用 `java.HMacHex` 的算法分发表（返回十六进制），再解回字节：
-            // 这样只需维护一处算法映射，也避开 hmac/digest crate 的多版本
-            // trait bound 纠缠（依赖树里同时存在 digest 0.10 与 0.11）。
             let hex_digest = super::js::java_hmac_hex_bytes(&key, text("algorithm"), &data)?;
             Ok(output(hex::decode(hex_digest)?))
         }
@@ -110,10 +96,6 @@ pub fn run(operation: &str, payload: &Value) -> anyhow::Result<Value> {
             anyhow::ensure!(result.len() <= 64 * 1024 * 1024, "解压内容过大");
             Ok(output(result))
         }
-        // `Packages.java.util.zip.Inflater(true)`（nowrap）：书源把自定义请求体的
-        // 压缩段用 raw deflate 存起来，再在脚本里逐块 inflate 取回 JSON。
-        // nowrap=true 表示**不带 zlib 头**，必须用 `DeflateDecoder` 而不是 `ZlibDecoder`；
-        // 用错会直接报 "invalid zlib header"，书源表现为「解码出 null、发现页空白」。
         "inflate" => {
             let data = bytes(&payload["data"])?;
             let nowrap = payload["nowrap"].as_bool().unwrap_or(true);
@@ -130,8 +112,6 @@ pub fn run(operation: &str, payload: &Value) -> anyhow::Result<Value> {
             anyhow::ensure!(result.len() <= 64 * 1024 * 1024, "解压内容过大");
             Ok(output(result))
         }
-        // `Packages.java.util.zip.GZIPOutputStream`: 源脚本用它把设备注册包
-        // gzip 压缩后再按自定义头部字节发送。
         "gzip" => {
             use std::io::Write;
             let data = bytes(&payload["data"])?;

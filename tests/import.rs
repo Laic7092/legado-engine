@@ -1,11 +1,8 @@
-//! 导入：分享链接、base64、裸 JSON，以及订阅源的列表摘要。全部离线。
-
 use std::ffi::{CStr, CString};
 
 use base64::Engine as _;
 use legado_engine::abi::{legado_import, legado_last_error, legado_rss_sources, legado_sources};
 
-/// 调一次不带 handle 的 ABI，返回 `Ok(JSON)` 或 `Err(错误信息)`。
 fn call<F>(f: F, input: &str) -> Result<String, String>
 where
     F: FnOnce(*const std::ffi::c_char) -> *const std::ffi::c_char,
@@ -50,7 +47,6 @@ fn a_share_link_with_base64_needs_no_engine_either() {
     assert_eq!(value["declaredKind"], "bookSource");
     assert_eq!(value["origin"], "base64");
     assert_eq!(value["bookSources"].as_array().unwrap().len(), 1);
-    // 原始对象原样返回，未知字段不丢
     assert_eq!(value["bookSources"][0]["bookSourceUrl"], "https://a.test");
 }
 
@@ -59,7 +55,6 @@ fn a_collection_wrapper_is_opened() {
     let value =
         import(r#"{"bookSources":[{"bookSourceUrl":"https://a.test"}],"other":1}"#).unwrap();
     assert_eq!(value["bookSources"].as_array().unwrap().len(), 1);
-    // 外壳不是"未识别"：它是包装，里面的东西已经找到了。
     assert_eq!(value["unknown"], 0);
 }
 
@@ -103,7 +98,6 @@ fn the_scheme_and_the_kind_are_case_insensitive() {
 
 #[test]
 fn an_escaped_src_is_decoded_before_use() {
-    // 百分号转义过的地址：没有 handle 时应该报"需要 handle"，说明地址解出来了。
     let error = import("legado://import/bookSource?src=https%3A%2F%2Fa.test%2Fb.json").unwrap_err();
     assert!(error.contains("https://a.test/b.json"), "{error}");
     assert!(error.contains("engine handle"), "{error}");
@@ -125,7 +119,6 @@ fn gzip_and_gbk_payloads_decode() {
     let gz = encoder.finish().unwrap();
     assert_eq!(decode_bytes(&gz, None).unwrap().as_bytes(), plain);
 
-    // 老站点直接吐 GBK：不能按 UTF-8 有损解，否则中文源名全变问号。
     let text = r#"[{"bookSourceName":"中文源","bookSourceUrl":"https://a.test"}]"#;
     let (gbk, _, _) = encoding_rs::GBK.encode(text);
     assert_eq!(decode_bytes(&gbk, None).unwrap(), text);
@@ -161,15 +154,12 @@ fn a_book_source_is_not_an_rss_source() {
 
 #[test]
 fn a_legacy_collection_still_imports() {
-    // 2.x 的字段名（`enable` / `ruleSearchUrl` / `ruleChapterList` / `ruleArticleList` …）
-    // 在今天下载到的合集里仍然到处可见。
     let value = import(include_str!("fixtures/legacy-collection.json")).unwrap();
     assert_eq!(value["bookSources"].as_array().unwrap().len(), 2);
     assert_eq!(value["rssSources"].as_array().unwrap().len(), 1);
     assert_eq!(value["replaceRules"].as_array().unwrap().len(), 1);
     assert_eq!(value["unknown"], 0);
 
-    // 迁移后的字段要真的落到新键名上，否则源进得去、用不了。
     let books = serde_json::to_string(&value["bookSources"]).unwrap();
     let summaries = call(|ptr| legado_sources(ptr), &books).unwrap();
     let summaries: Vec<serde_json::Value> = serde_json::from_str(&summaries).unwrap();

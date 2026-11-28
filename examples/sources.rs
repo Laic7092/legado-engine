@@ -1,7 +1,3 @@
-//! Run `search` against the enabled sources of a Legado source file.
-//!
-//! usage: cargo run --release --example sources -- <sources.json> [js|plain]
-
 use anyhow::{anyhow, Result};
 use legado_engine::model::book_source::BookSource;
 use legado_engine::pipeline::{Config, Engine};

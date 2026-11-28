@@ -38,13 +38,10 @@ impl RssSource {
         self.enabled != Some(false)
     }
 
-    /// 订阅源地址；`singleUrl` 为 true 时它本身就是一篇文章。
     pub fn home_url(&self) -> &str {
         self.source_url.trim()
     }
 
-    /// `sortUrl` 里的分类列表。字段是一个 JSON 字符串（`[{"title":…,"url":…}]`），
-    /// 与 `exploreUrl` 一样由调用方解析。
     pub fn sort_kinds(&self) -> Vec<Value> {
         let raw = self.sort_url.as_deref().unwrap_or_default().trim();
         if raw.is_empty() {
@@ -60,10 +57,6 @@ impl RssSource {
     }
 }
 
-/// 从任意 JSON 值还原订阅源。
-///
-/// 只做字段改名，不做结构迁移：订阅源从 2.x 到 3.0 只改过几个键名，而且
-/// 老存档（`rssSource.json`）里 `enable` 与 `enabled` 两种写法都出现过。
 pub fn rss_source_from_value(mut value: Value) -> serde_json::Result<RssSource> {
     if let Some(obj) = value.as_object_mut() {
         for (old, new) in [
