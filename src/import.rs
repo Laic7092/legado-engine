@@ -3,6 +3,7 @@
 //! 接受的形状：
 //!
 //! - `legado://import/bookSource?src=https://example.com/b.json`
+//! - `yuedu://booksource/importonline?src=https://example.com/b.json`
 //! - 裸 URL、`base64:…`、data URL、gzip
 //! - JSON 正文
 //! - 夹在上述任意一种前后的分享文案
@@ -76,8 +77,9 @@ impl Imported {
 
 /// 从一段（可能是分享文案的）文本里找链接。
 ///
-/// 只认 `legado://` 与裸的 http(s) 地址；**以 `{`/`[` 开头的文本直接判为正文**，
-/// 否则 JSON 里出现的第一个 URL 会被误当成下载地址。
+/// 认 `legado://` 与 `yuedu://`（书源站的两种写法），以及裸的 http(s)
+/// 地址；**以 `{`/`[` 开头的文本直接判为正文**，否则 JSON 里出现的第一个
+/// URL 会被误当成下载地址。
 pub fn parse_share_text(text: &str) -> Option<Link> {
     let text = text.trim();
     if text.starts_with('{') || text.starts_with('[') {
@@ -89,9 +91,16 @@ pub fn parse_share_text(text: &str) -> Option<Link> {
     find_http_url(text).map(|src| Link { kind: None, src })
 }
 
+/// 链接的协议头。书源站两种写法都有：`legado://` 是 Legado 自己的，
+/// `yuedu://` 是书源仓库常用的；后面的语法一样。
+const SCHEMES: [&str; 2] = ["legado://", "yuedu://"];
+
 fn find_scheme_link(text: &str) -> Option<Link> {
     let lower = text.to_ascii_lowercase();
-    let start = lower.find("legado://")?;
+    let (start, scheme) = SCHEMES
+        .iter()
+        .filter_map(|scheme| lower.find(scheme).map(|at| (at, *scheme)))
+        .min_by_key(|(at, _)| *at)?;
     let rest = &text[start..];
     // 整段文本以链接开头时只按空白切：`src=` 后面可能带着没转义的引号甚至整段 JSON，
     // 把 `"` 也当结束符会把内容砍在半路。链接前面还有话（分享文案）时才用完整
@@ -103,25 +112,30 @@ fn find_scheme_link(text: &str) -> Option<Link> {
                 || (!at_start && matches!(ch, '"' | '\'' | '<' | '>' | '，' | '。' | ')' | '）'))
         })
         .unwrap_or(rest.len());
-    Some(parse_legado_link(&rest[..end]))
+    Some(parse_scheme_link(&rest[..end], scheme))
 }
 
-/// 手动拆 `legado://import/<kind>?src=…`。
+/// 手动拆 `<scheme>://import/<kind>?src=…`。
 ///
 /// 不直接丢给 `url::Url`：`src` 里的地址经常**没有**转义，`?a=1&b=2` 这种
 /// 查询串会被当成链接自己的参数，地址就被截断在半路上。这里把 `src=` 之后的
 /// **整段**都算地址，然后只做一次百分号解码，容错更好。
-fn parse_legado_link(raw: &str) -> Link {
-    let rest = &raw["legado://".len().min(raw.len())..];
+fn parse_scheme_link(raw: &str, scheme: &str) -> Link {
+    let rest = &raw[scheme.len().min(raw.len())..];
     let (path, query) = match rest.split_once('?') {
         Some((path, query)) => (path, Some(query)),
         None => (rest, None),
     };
     // `legado://import/bookSource`、`legado:///import/bookSource`、`legado://bookSource`
+    // `yuedu://booksource/importonline` 的 `importonline` 是动作，不是类别。
     let kind = path
         .split('/')
         .rev()
-        .find(|segment| !segment.is_empty() && !segment.eq_ignore_ascii_case("import"))
+        .find(|segment| {
+            !segment.is_empty()
+                && !segment.eq_ignore_ascii_case("import")
+                && !segment.eq_ignore_ascii_case("importonline")
+        })
         .map(|segment| segment.trim().to_string())
         .filter(|segment| !segment.is_empty());
     let src = query
@@ -437,17 +451,31 @@ mod tests {
     #[test]
     fn the_kind_is_read_from_the_path() {
         assert_eq!(
-            parse_legado_link("legado://import/bookSource?src=x")
+            parse_scheme_link("legado://import/bookSource?src=x", "legado://")
                 .kind
                 .as_deref(),
             Some("bookSource")
         );
         assert_eq!(
-            parse_legado_link("legado:///import/replaceRule?src=x")
+            parse_scheme_link("legado:///import/replaceRule?src=x", "legado://")
                 .kind
                 .as_deref(),
             Some("replaceRule")
         );
+    }
+
+    #[test]
+    fn a_yuedu_link_is_a_share_link_too() {
+        let link = parse_share_text(
+            "https://yuedu.example 一键导入 yuedu://booksource/importonline?src=https://a.test/b.json",
+        )
+        .unwrap();
+        assert_eq!(link.kind.as_deref(), Some("booksource"));
+        assert_eq!(link.src, "https://a.test/b.json");
+        // 两种协议头的写法走同一条路。
+        let legacy =
+            parse_share_text("legado://import/bookSource?src=https://a.test/b.json").unwrap();
+        assert_eq!(legacy.src, link.src);
     }
 
     #[test]

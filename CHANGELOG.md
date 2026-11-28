@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1
+
+### 新增
+
+- 导入也认 `yuedu://`：书源仓库的一键导入链接是
+  `yuedu://booksource/importonline?src=…`，以前只有 `legado://` 被当成分享
+  链接，这种链接会整段被当作正文而报错。`find_scheme_link` 现在同时找两种
+  协议头；`importonline` 当作动作而不是类别，`declaredKind` 仍报
+  `booksource` / `rsssource`。
+
 ## 0.4.0
 
 新增的 ABI 函数均为追加；`legado_explore` 签名未变，老宿主无需改动。
