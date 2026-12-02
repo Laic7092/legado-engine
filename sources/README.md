@@ -1,6 +1,6 @@
 # 示例书源
 
-两个文件都是 Legado 书源 JSON，直接用 `legado_open` 的宿主导入即可。
+两个文件都是 Legado 书源 JSON：用 `legado_import` 导入，或由宿主解析后传给各接口。
 
 | 文件 | 类型 | 说明 |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ legado_eval(engine, source_json,
 ```
 
 下载不需要登录，但站点对连续下载限速（429）。宿主应当让用户**选一个**格式，
-不要三条连着下。下载主机是 `dl.wenku8.com`，会 302 到 `dl1.wenku8.com`；引擎
+不要两条连着下。下载主机是 `dl.wenku8.com`，会 302 到 `dl1.wenku8.com`；引擎
 已处理跨域跳转时显式 `Host` 失效的问题（否则 403）。
 
 ## zxcs

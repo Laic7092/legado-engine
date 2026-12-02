@@ -17,6 +17,11 @@ let toc = engine.toc(&source, &book)?;
 let text = engine.content(&source, &book, &toc[0])?;   // 原文，未净化
 ```
 
+## 部署
+
+C ABI 是主接口，HTTP 只服务 Web。单文件 `legado`（规划）+ Cloudflare Tunnel /
+Tailscale；无 Docker、无桌面 App。见 [`docs/deployment.md`](docs/deployment.md)。
+
 ## 功能
 
 - 规则：CSS、XPath、JSONPath、正则、模板，`&&` / `||` / `%%` 连接，`##` 替换
@@ -91,7 +96,8 @@ make test-c   # 用 C 程序调用一遍 C ABI
 - 只影响进行中的调用，之后的调用照常，无需重置。
 - 检查点：HTTP 发送、读 body、重试退避、`concurrentRate` 排队、书源脚本、
   下载落盘前。取消不写文件。
-- 一个 handle 上并发多个调用时全部叫停。需要按任务隔离时用多个 handle。
+- 一个 handle 上并发多个调用时全部叫停。多个 handle 的 JS 状态目前不隔离，
+  单进程建议一个 handle（见下）。
 
 ## 已知边界
 
@@ -107,13 +113,20 @@ make test-c   # 用 C 程序调用一遍 C ABI
   / `{{page}}`）；`legado_explore` 等价于 `key=""`、`page=1`。`sortUrl` 同理。
 - 净化为独立步骤：`legado_content` / `legado_rss_content` 返回原文，宿主用
   `legado_replace` 施加规则；缓存存原文。
-- 净化 `pattern` 按 Java 正则处理：Rust 正则走快路径，后向引用 / 前后向断言
-  退回 QuickJS，`\Q…\E`、`(?x)` 报错并保持原样。被 `scope` 过滤的规则进 `skipped`。
+- `legado_replace` 的 `pattern` 按 Java 正则处理：Rust 正则走快路径，后向引用 /
+  前后向断言退回 QuickJS，`\Q…\E`、`(?x)` 报错并保持原样。被 `scope` 过滤的规则
+  进 `skipped`。
 - 导入支持 JSON / base64 / gzip，不支持 zip；`src` 指向网页时提示改用 raw 地址。
 - 订阅源分页仅走 `ruleNextPage`，`sourceUrl` 中的 `{{page}}` 不自增。
 - 净化脚本沙盒只有 `result`，无 `java.*` / `source.*`。
 - 书源脚本硬上限 120 秒（兜死循环）。
 - 仅在 Linux 上本地验证，其他目标由 CI 构建。
+- JS 侧状态（`js_store`、JS 用的 `HttpClient`）目前是进程级：多个 handle 的 JS
+  隔离不完整，第一个打开的 handle 会赢。完整清单与路线图见
+  [`docs/roadmap.md`](docs/roadmap.md)。
+- 浏览器 / WebView 宿主：引擎走自己的 reqwest，不继承浏览器的代理 / PAC / cookie /
+  UA；代理只能在 `legado_open` 配置（HTTP / HTTPS），移动端不检测系统代理，
+  运行中不可切换。部署见 [`docs/deployment.md`](docs/deployment.md)。
 
 ## 目录
 
@@ -127,3 +140,5 @@ make test-c   # 用 C 程序调用一遍 C ABI
 | `src/pipeline.rs` | 搜索、详情、目录、正文、下载、订阅源、导入 |
 | `src/abi.rs` | C ABI |
 | `src/service/` | 浏览器登录接口（未实现） |
+| `docs/roadmap.md` | 已知局限、未接线能力与路线图 |
+| `docs/deployment.md` | 部署、HTTP 契约、安全 |

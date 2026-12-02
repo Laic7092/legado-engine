@@ -5,6 +5,11 @@
 `cargo build --release --lib` 产出 `liblegado_engine.a`。Linux 需 `-lpthread -ldl -lm`；
 其他目标用 `cargo rustc --release --lib -- --print native-static-libs` 查。
 
+## 部署
+
+C ABI 是主接口；Web 用单文件 HTTP 服务（规划）。部署、`/v1`、安全见
+[`deployment.md`](deployment.md)。
+
 ## 生命周期
 
 ```c
@@ -48,7 +53,8 @@ if (!json) {
 ```
 
 - 只影响进行中的调用；之后的调用照常，无需重置。
-- 同一 handle 上的并发调用会被一起叫停。按任务隔离时使用多个 handle。
+- 同一 handle 上的并发调用会被一起叫停。多个 handle 的 JS 状态目前不隔离，
+  单进程建议一个 handle。
 - 检查点：HTTP 发送、读 body、重试退避、`concurrentRate` 排队、书源脚本、
   下载落盘前（取消时不写文件）。
 - 已写出的字节不会回滚；落盘之后的取消不影响文件完整性。
@@ -76,6 +82,27 @@ if (!json) {
 - 书源 `concurrentRate`（`"1/300"` = 每 300ms 一次，`"3"` = 串行且间隔 3 秒）对
   搜索 / 详情 / 目录 / 正文 / 下载生效，跨线程共享窗口。
 - 书源脚本硬上限 120 秒，用于终止死循环。
+
+## 代理与浏览器宿主
+
+代理只在 `legado_open` 时确定，运行中无法切换：
+
+- `proxy` 仅接受 `http://` / `https://`；不传时尝试系统代理（Windows 注册表、
+  macOS `networksetup`、GNOME `gsettings`），其他平台读 `HTTPS_PROXY` /
+  `HTTP_PROXY` / `ALL_PROXY`（Android / iOS 通常没有这些变量）。
+- `direct: true` 忽略系统代理。
+- 不支持 SOCKS5、PAC、自定义 `no_proxy`。
+
+引擎走自己的 reqwest，不经过浏览器 / WebView 的网络栈：
+
+- 浏览器里配置的代理、PAC、cookie、UA 对引擎无效；反过来，浏览器登录得到的
+  cookie 需要 `legado_set_cookie` 注入（`webview_cookies` 目前只有结构体，未接线）。
+- 宿主是 WebView / Electron 等时，只能在打开引擎时显式传 `proxy`；没有
+  「把请求交给宿主 fetch」的 transport 回调。
+- WASM 目标当前不可用（tokio 多线程、socket、QuickJS、静态库加载都不适配）。
+
+浏览器宿主用单文件 HTTP 服务（见 [`deployment.md`](deployment.md)），不要把引擎
+塞进浏览器。运行时切换代理仍待补，见 [`roadmap.md`](roadmap.md)。
 
 ## 输入格式
 
@@ -216,6 +243,7 @@ extern fn legado_explore_page(engine: LegadoEngine, source: CString, url: CStrin
 extern fn legado_info(engine: LegadoEngine, source: CString, bookUrl: CString) -> CString?
 extern fn legado_toc(engine: LegadoEngine, source: CString, bookJson: CString) -> CString?
 extern fn legado_content(engine: LegadoEngine, source: CString, bookJson: CString, chapterJson: CString) -> CString?
+extern fn legado_download(engine: LegadoEngine, source: CString, url: CString, destPath: CString) -> CString?
 
 extern fn legado_cookie_header(engine: LegadoEngine, source: CString, url: CString) -> CString?
 extern fn legado_set_cookie(engine: LegadoEngine, source: CString, url: CString, cookie: CString) -> CString?
