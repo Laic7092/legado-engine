@@ -163,6 +163,12 @@ async fn fetch_inner(
     }
     let mut last_err: Option<anyhow::Error> = None;
     let max_retries = req.retry;
+    // Retrying a POST or PATCH can submit a login or a "mark as read" twice.
+    // Only replay methods that are safe to repeat.
+    let retryable = matches!(
+        req.method,
+        HttpMethod::GET | HttpMethod::HEAD | HttpMethod::PUT | HttpMethod::DELETE
+    );
     for attempt in 0..=max_retries {
         crate::cancel::check()?;
         let req = req.clone();
@@ -311,7 +317,7 @@ async fn fetch_inner(
                 {
                     body = format!("<?xml version=\"1.0\"?>{}", body);
                 }
-                if !is_successful && attempt < max_retries {
+                if !is_successful && retryable && attempt < max_retries {
                     wait_hint = retry_after(&status, &headers);
                     last_err = Some(anyhow::anyhow!("request failed with status {}", status));
                 } else {
@@ -331,7 +337,7 @@ async fn fetch_inner(
             }
         }
 
-        if attempt < max_retries {
+        if retryable && attempt < max_retries {
             let wait = wait_hint
                 .take()
                 .unwrap_or_else(|| Duration::from_millis(200 * (attempt as u64 + 1)));
@@ -376,18 +382,61 @@ pub(crate) fn decode_body(
                 .map(str::to_string)
         });
 
-    let text = if let Some(label) = label {
-        match Encoding::for_label(label.trim().as_bytes()) {
-            Some(encoding) => {
-                let (text, _, _) = encoding.decode(bytes);
-                text.into_owned()
-            }
-            None => String::from_utf8_lossy(bytes).into_owned(),
+    let encoding = label
+        .as_deref()
+        .and_then(|label| Encoding::for_label(label.trim().as_bytes()))
+        .or_else(|| guess_charset(bytes));
+    let text = match encoding {
+        Some(encoding) => {
+            let (text, _, _) = encoding.decode(bytes);
+            text.into_owned()
         }
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
+        None => String::from_utf8_lossy(bytes).into_owned(),
     };
     strip_bom(&text).to_string()
+}
+
+/// Last resort when neither the header nor a `<meta>` tag names a charset.
+/// Plenty of Chinese sites still ship GBK/GB18030 without saying so, and reading
+/// those as UTF-8 used to fill the page with replacement characters.
+///
+/// Valid UTF-8 is left alone; otherwise GB18030 (the superset of GBK) is tried
+/// first because it dominates this ecosystem, then Big5 for traditional sites.
+fn guess_charset(bytes: &[u8]) -> Option<&'static Encoding> {
+    if bytes.is_ascii() || std::str::from_utf8(bytes).is_ok() {
+        return None;
+    }
+    for label in ["gb18030", "big5"] {
+        let Some(encoding) = Encoding::for_label(label.as_bytes()) else {
+            continue;
+        };
+        let (text, had_errors) = encoding.decode_without_bom_handling(bytes);
+        if !had_errors && looks_like_text(&text) {
+            return Some(encoding);
+        }
+    }
+    None
+}
+
+/// Rejects the noise a wrong guess produces: control characters and stray
+/// unassigned code points mean the bytes were not this encoding.
+fn looks_like_text(text: &str) -> bool {
+    let mut useful = 0usize;
+    let mut suspects = 0usize;
+    for ch in text.chars() {
+        if ch == '\u{fffd}' {
+            return false;
+        }
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            suspects += 1;
+        } else if ch.is_alphanumeric() || ch.is_ascii_punctuation() || ch.is_whitespace() {
+            useful += 1;
+        } else if !(ch as u32 > 0x2e80) {
+            // Symbols, accents and punctuation outside CJK are ordinary.
+            useful += 1;
+        }
+    }
+    suspects * 10 <= useful + suspects
 }
 
 fn strip_bom(text: &str) -> &str {
@@ -516,6 +565,111 @@ fn is_xml_response(content_type: Option<&str>, body: &str) -> bool {
         || body.trim_start().starts_with("<feed")
 }
 
+/// A file that was streamed to disk instead of being buffered in memory.
+pub struct Downloaded {
+    pub url: String,
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub size: u64,
+    /// The first bytes, kept for charset sniffing and magic checks.
+    pub head: Vec<u8>,
+}
+
+const DOWNLOAD_HEAD_BYTES: usize = 64 * 1024;
+
+/// Streams `req` straight into `dest` through a `.part` file.
+///
+/// A whole TXT file used to be read into memory before being written, which
+/// made big books fail where the disk would have been fine. The file only
+/// appears under its final name once the download finished.
+pub async fn download(
+    client: &reqwest::Client,
+    req: RequestSpec,
+    dest: &std::path::Path,
+) -> anyhow::Result<Downloaded> {
+    let mut temp = dest.as_os_str().to_os_string();
+    temp.push(".part");
+    let temp = std::path::PathBuf::from(temp);
+    if let Some(parent) = temp
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| anyhow::anyhow!("create {}: {error}", parent.display()))?;
+    }
+
+    let mut builder = client.get(&req.url);
+    if let Some(timeout) = req.timeout {
+        builder = builder.timeout(timeout);
+    }
+    for (name, value) in &req.headers {
+        builder = builder.header(name, value);
+    }
+    let mut response = crate::cancel::guard(builder.send()).await??;
+    let url = response.url().to_string();
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+
+    if status >= 400 {
+        let body = crate::cancel::guard(response.text()).await??;
+        let snippet: String = body.trim().chars().take(240).collect();
+        let _ = std::fs::remove_file(&temp);
+        if snippet.is_empty() {
+            anyhow::bail!("the source answered {status} for {url}");
+        }
+        anyhow::bail!("the source answered {status} for {url}: {snippet}");
+    }
+
+    use std::io::Write;
+    let outcome = async {
+        let mut file = std::fs::File::create(&temp)
+            .map_err(|error| anyhow::anyhow!("create {}: {error}", temp.display()))?;
+        let mut head: Vec<u8> = Vec::new();
+        let mut size: u64 = 0;
+        loop {
+            crate::cancel::check()?;
+            let Some(chunk) = crate::cancel::guard(response.chunk()).await?? else {
+                break;
+            };
+            if head.len() < DOWNLOAD_HEAD_BYTES {
+                let take = (DOWNLOAD_HEAD_BYTES - head.len()).min(chunk.len());
+                head.extend_from_slice(&chunk[..take]);
+            }
+            file.write_all(&chunk)
+                .map_err(|error| anyhow::anyhow!("write {}: {error}", temp.display()))?;
+            size += chunk.len() as u64;
+        }
+        file.sync_all()
+            .map_err(|error| anyhow::anyhow!("flush {}: {error}", temp.display()))?;
+        anyhow::ensure!(size > 0, "the source sent an empty file for {url}");
+        anyhow::ensure!(crate::cancel::check().is_ok(), crate::cancel::error());
+        std::fs::rename(&temp, dest).map_err(|error| {
+            anyhow::anyhow!("move {} to {}: {error}", temp.display(), dest.display())
+        })?;
+        Ok::<_, anyhow::Error>((size, head))
+    }
+    .await;
+
+    let (size, head) = match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+    };
+    Ok(Downloaded {
+        url,
+        status,
+        content_type,
+        size,
+        head,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,6 +702,27 @@ mod tests {
         assert!(!text.starts_with('\u{feff}'), "BOM 必须被剥掉");
         assert_eq!(text, r#"{"code":1,"data":[{"name":"第一章"}]}"#);
         assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok());
+    }
+
+    #[test]
+    fn decode_body_guesses_gbk_when_nothing_declares_a_charset() {
+        // "小说收藏排行榜" in GBK, with no header and no meta tag.
+        let bytes = b"\xd0\xa1\xcb\xb5\xca\xd5\xb2\xd8\xc5\xc5\xd0\xd0\xb0\xf1";
+        let text = decode_body(bytes, None, Some("text/html"));
+        assert_eq!(text, "小说收藏排行榜");
+    }
+
+    #[test]
+    fn decode_body_leaves_valid_utf8_alone() {
+        let text = "第一章 开始";
+        let decoded = decode_body(text.as_bytes(), None, None);
+        assert_eq!(decoded, text);
+    }
+
+    #[test]
+    fn decode_body_keeps_utf8_json_with_non_ascii() {
+        let body = r#"{"name":"中文","list":[1,2]}"#;
+        assert_eq!(decode_body(body.as_bytes(), None, None), body);
     }
 
     #[test]

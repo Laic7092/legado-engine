@@ -34,6 +34,77 @@ fn placeholder_re() -> &'static regex::Regex {
     RE.get_or_init(|| regex::Regex::new(r"\$(\d{1,2})").unwrap())
 }
 
+fn img_tag_re() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?is)<img\b[^>]*>").unwrap())
+}
+
+fn img_src_re() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?is)\b(src|data-src|data-original)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))"#,
+        )
+        .unwrap()
+    })
+}
+
+fn img_style_re() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r#"(?is)\bstyle\s*=\s*("[^"]*"|'[^']*')"#).unwrap())
+}
+
+/// Pulls image URLs out of whatever a comic rule produced: `<img>` tags, a JSON
+/// array of URLs, or one URL per line. Order is kept and duplicates dropped.
+fn image_urls_from(text: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    fn push(urls: &mut Vec<String>, value: &str) {
+        let value = value.trim().trim_matches('"').replace("&amp;", "&");
+        if value.is_empty() {
+            return;
+        }
+        let usable = value.starts_with("http://")
+            || value.starts_with("https://")
+            || value.starts_with("//")
+            || value.starts_with('/')
+            || value.starts_with("data:image");
+        if usable && !urls.iter().any(|existing| existing == &value) {
+            urls.push(value);
+        }
+    }
+
+    let trimmed = text.trim();
+    if trimmed.starts_with('[') {
+        if let Ok(serde_json::Value::Array(items)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            for item in items {
+                if let Some(url) = item.as_str() {
+                    push(&mut urls, url);
+                } else if let Some(url) = item.get("src").and_then(|value| value.as_str()) {
+                    push(&mut urls, url);
+                }
+            }
+            return urls;
+        }
+    }
+
+    for tag in img_tag_re().find_iter(text) {
+        if let Some(caps) = img_src_re().captures(tag.as_str()) {
+            if let Some(value) = caps.get(3).or_else(|| caps.get(4)).or_else(|| caps.get(5)) {
+                push(&mut urls, value.as_str());
+            }
+        }
+    }
+    if !urls.is_empty() {
+        return urls;
+    }
+    for line in text.lines() {
+        push(&mut urls, line);
+    }
+    urls
+}
+
 #[derive(Clone, Default)]
 pub struct RuleEngine;
 
@@ -522,11 +593,197 @@ impl RuleEngine {
                         }
                     }
 
-                    return content;
+                    return self.apply_image_rules(&rule, content, base_url);
                 }
 
                 String::new()
             })
+        })
+    }
+
+    /// `imageDecode` and `imageStyle` were parsed and then ignored, so hosts got
+    /// encrypted / hotlink-protected `src` values and broken images.
+    fn apply_image_rules(
+        &self,
+        rule: &crate::model::rule::ContentRule,
+        content: String,
+        base_url: &str,
+    ) -> String {
+        let decode = rule
+            .image_decode
+            .as_deref()
+            .map(str::trim)
+            .filter(|rule| !rule.is_empty());
+        let style = rule
+            .image_style
+            .as_deref()
+            .map(str::trim)
+            .filter(|style| !style.is_empty());
+        if decode.is_none() && style.is_none() {
+            return content;
+        }
+        if !content.contains("<img") && !content.contains("<IMG") {
+            return content;
+        }
+
+        img_tag_re()
+            .replace_all(&content, |tag: &regex::Captures| {
+                let mut tag = tag[0].to_string();
+                if let Some(decode) = decode {
+                    if let Some(caps) = img_src_re().captures(&tag) {
+                        let raw = caps
+                            .get(3)
+                            .or_else(|| caps.get(4))
+                            .or_else(|| caps.get(5))
+                            .map(|value| value.as_str().to_string())
+                            .unwrap_or_default();
+                        if !raw.trim().is_empty() {
+                            let decoded = self.decode_image_url(decode, &raw, base_url);
+                            if !decoded.trim().is_empty() && decoded != raw {
+                                let attr = caps.get(1).map(|m| m.as_str()).unwrap_or("src");
+                                let replacement =
+                                    format!("{attr}=\"{}\"", decoded.replace('"', "&quot;"));
+                                tag = format!(
+                                    "{}{}{}",
+                                    &tag[..caps.get(0).unwrap().start()],
+                                    replacement,
+                                    &tag[caps.get(0).unwrap().end()..]
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(style) = style {
+                    let attr = format!("style=\"{}\"", style.replace('"', "&quot;"));
+                    match img_style_re().find(&tag) {
+                        Some(found) => {
+                            tag =
+                                format!("{}{}{}", &tag[..found.start()], attr, &tag[found.end()..]);
+                        }
+                        None => {
+                            if let Some(end) = tag.rfind('>') {
+                                tag.insert_str(end, &format!(" {attr}"));
+                            }
+                        }
+                    }
+                }
+                tag
+            })
+            .into_owned()
+    }
+
+    fn decode_image_url(&self, rule: &str, value: &str, base_url: &str) -> String {
+        let trimmed = rule.trim();
+        let javascript = trimmed.starts_with("@js:") || trimmed.starts_with("<js>");
+        if !javascript && trimmed.contains("##") {
+            return apply_legado_regex(value, trimmed);
+        }
+        RuleEngine::eval_rule_on(trimmed, value, base_url, false)
+            .into_iter()
+            .find(|decoded| !decoded.trim().is_empty())
+            .unwrap_or_else(|| value.to_string())
+    }
+
+    /// Comic sources (`bookSourceType: 2`) put image URLs where a novel puts
+    /// text. Same pre-processing as `content`, but every match is kept instead
+    /// of the first one, and `imageDecode` is applied per URL.
+    pub fn content_images(&self, source: &BookSource, body: &str, base_url: &str) -> Vec<String> {
+        with_source(source, || {
+            let rule = source.rule_content.clone().unwrap_or_default();
+            let mut content_body = body.to_string();
+            if let Some(source_regex) = rule
+                .source_regex
+                .as_deref()
+                .filter(|rule| !rule.trim().is_empty())
+            {
+                content_body = apply_legado_regex(&content_body, source_regex);
+            }
+            if let Some(web_js) = rule
+                .web_js
+                .as_deref()
+                .filter(|rule| !rule.trim().is_empty())
+            {
+                match eval_js(self.strip_mode_prefix(web_js), &content_body, base_url) {
+                    Ok(processed) if !processed.trim().is_empty() => content_body = processed,
+                    Ok(_) => {}
+                    Err(error) => push_js_log(format!("[webJs] {error}")),
+                }
+            }
+
+            let raw = match rule
+                .content
+                .as_deref()
+                .map(str::trim)
+                .filter(|rule| !rule.is_empty())
+            {
+                Some(content_rule) => {
+                    let (pure, script) = extract_js(content_rule);
+                    let input = if pure.trim().is_empty() {
+                        content_body.clone()
+                    } else {
+                        self.extract_content(pure, &content_body)
+                    };
+                    match script.filter(|script| !script.trim().is_empty()) {
+                        Some(script) => match eval_js(script, &input, base_url) {
+                            Ok(output) => output,
+                            Err(error) => {
+                                push_js_log(format!("[正文 JS] {error}"));
+                                input
+                            }
+                        },
+                        None => {
+                            let values = RuleEngine::eval_rule_on(
+                                content_rule,
+                                &content_body,
+                                base_url,
+                                true,
+                            );
+                            if values.is_empty() {
+                                input
+                            } else {
+                                values.join("\n")
+                            }
+                        }
+                    }
+                }
+                None => content_body.clone(),
+            };
+
+            let mut images = image_urls_from(&raw);
+            if let Some(decode) = rule
+                .image_decode
+                .as_deref()
+                .map(str::trim)
+                .filter(|rule| !rule.is_empty())
+            {
+                images = images
+                    .iter()
+                    .map(|url| {
+                        let decoded = self.decode_image_url(decode, url, base_url);
+                        if decoded.trim().is_empty() {
+                            url.clone()
+                        } else {
+                            decoded
+                        }
+                    })
+                    .collect();
+            }
+            // Relative paths only make sense against the page they came from.
+            images
+                .into_iter()
+                .map(|url| {
+                    if url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("data:")
+                    {
+                        url
+                    } else if url.starts_with("//") {
+                        format!("https:{url}")
+                    } else {
+                        crate::crawler::url_analyzer::absolute_url(base_url, &url)
+                    }
+                })
+                .collect()
         })
     }
 
@@ -754,6 +1011,24 @@ impl RuleEngine {
         }
 
         result
+    }
+
+    /// `ruleContent.title`: the page's own title, which Legado uses to rename a
+    /// chapter (web novels add the real chapter name only on the page).
+    pub fn content_title(&self, source: &BookSource, body: &str, base_url: &str) -> Option<String> {
+        let rule = source.rule_content.clone().unwrap_or_default();
+        let title_rule = rule
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|rule| !rule.is_empty())?
+            .to_string();
+        with_source(source, || {
+            RuleEngine::eval_rule_on(&title_rule, body, base_url, false)
+                .into_iter()
+                .map(|value| crate::util::text::strip_whitespace(value.trim()))
+                .find(|value| !value.is_empty())
+        })
     }
 
     pub fn next_content_url(
@@ -3379,7 +3654,15 @@ fn apply_legado_regex(text: &str, regex_part: &str) -> String {
 fn apply_regex_replace_first(text: &str, pattern: &str, replacement: &str) -> String {
     let re = match regex::Regex::new(pattern) {
         Ok(r) => r,
-        Err(_) => return text.to_string(),
+        Err(error) => {
+            // `##` with a third segment means "replace the first match only";
+            // the JavaScript fallback is global, so it cannot stand in here.
+            // Say so instead of pretending the rule matched nothing.
+            crate::warning::push(format!(
+                "the rule regex `{pattern}` is not supported by the Rust engine ({error}); a first-match-only rule needs Rust regex support, the text was left unchanged"
+            ));
+            return text.to_string();
+        }
     };
     re.replace(text, replacement).to_string()
 }

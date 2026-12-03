@@ -24,5 +24,11 @@ jobs:
       - run: cargo test --test import
       - run: cargo test --test replace
       - run: cargo test --test cancel
+      - run: cargo test --test abi
+      - run: cargo test --test image
+      - run: cargo test --test isolation
+      - run: cargo test --test login_check
+      - run: cargo test --test paging
+      - run: cargo test --test fetcher
       - run: cargo build --release --lib
       - run: make test-c

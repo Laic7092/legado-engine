@@ -1,4 +1,4 @@
-use crate::crawler::fetcher::{HttpMethod, RequestSpec};
+use crate::crawler::fetcher::{FetchResponse, HttpMethod, RequestSpec};
 use crate::crawler::url_analyzer::parse_source_headers;
 use crate::crawler::{http_client::HttpClient, source_session::SourceHttpContext};
 use crate::model::book_source::BookSource;
@@ -24,6 +24,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -49,13 +50,45 @@ fn crypt_config_message(err: &anyhow::Error) -> Option<String> {
     err.downcast_ref::<CryptConfigError>().map(|e| e.0.clone())
 }
 
-static JS_KV: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
-static JS_KV_ORDER: Lazy<Mutex<VecDeque<String>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
+/// The JS side of one engine: which HttpClient answers `java.ajax`, which
+/// directory `js_store.json` lives in, and which bucket holds its variables.
+///
+/// Installed for the whole duration of a call by [`scope`], so two handles
+/// opened in the same process never share HTTP state, storage or variables.
+#[derive(Clone)]
+pub struct JsEngine {
+    pub id: u64,
+    pub http: HttpClient,
+    pub storage_dir: Option<PathBuf>,
+    /// `direct: true` at open time: JS requests must skip the proxy too, not
+    /// only the Rust pipeline's.
+    pub direct: bool,
+}
+
+impl JsEngine {
+    pub fn new(http: HttpClient, storage_dir: Option<PathBuf>, direct: bool) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            http,
+            storage_dir,
+            direct,
+        }
+    }
+}
+
 const JS_KV_CAP: usize = 2048;
 const JS_KV_MAX_VALUE_BYTES: usize = 1024 * 1024;
-static JS_STORE: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(load_js_store()));
-static JS_STORAGE_DIR: OnceLock<PathBuf> = OnceLock::new();
-static JS_DEFAULT_HTTP: OnceLock<HttpClient> = OnceLock::new();
+/// engine id → key → value: `source.getVariable` in one handle must never see
+/// another handle's variables.
+static JS_KV: Lazy<Mutex<HashMap<u64, HashMap<String, String>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static JS_KV_ORDER: Lazy<Mutex<HashMap<u64, VecDeque<String>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+/// engine id → `js_store.json` content, read from that engine's `storageDir`
+/// on first use.
+static JS_STORE: Lazy<Mutex<HashMap<u64, HashMap<String, String>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 static JS_FALLBACK_HTTP: Lazy<HttpClient> =
     Lazy::new(|| HttpClient::new(30, None).expect("JS HTTP client"));
 static JS_HTTP_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(|| {
@@ -70,7 +103,7 @@ struct CachedJsLib {
     retry_at: Option<Instant>,
 }
 
-static JS_LIB_CACHE: Lazy<Mutex<HashMap<String, CachedJsLib>>> =
+static JS_LIB_CACHE: Lazy<Mutex<HashMap<(u64, String), CachedJsLib>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 const JS_LIB_RETRY_AFTER: Duration = Duration::from_secs(60);
 const JS_MAX_STACK_SIZE: usize = 1024 * 1024;
@@ -89,15 +122,15 @@ static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
         .build()
         .expect("failed to build JS HTTP client")
 });
-static JS_DEVICE_ID: Lazy<String> = Lazy::new(|| {
-    let mut map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = map.get("__device_id") {
-        return existing.clone();
+/// One device id per engine, kept in that engine's bucket.
+fn device_id() -> String {
+    if let Some(existing) = memory_get("__device_id") {
+        return existing;
     }
     let generated = Uuid::new_v4().to_string();
-    map.insert("__device_id".to_string(), generated.clone());
+    memory_put("__device_id".to_string(), generated.clone());
     generated
-});
+}
 
 #[derive(Clone, Default)]
 struct JsSourceInfo {
@@ -139,6 +172,45 @@ thread_local! {
     static LOGIN_EFFECTS: RefCell<LoginEffects> = RefCell::new(LoginEffects::default());
     static LAST_RESPONSE: RefCell<Option<String>> = const { RefCell::new(None) };
     static EXPLORE_INTENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_ENGINE: RefCell<Option<JsEngine>> = const { RefCell::new(None) };
+}
+
+pub struct EngineScope(Option<JsEngine>);
+
+impl Drop for EngineScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        ACTIVE_ENGINE.with(|cell| cell.replace(previous));
+    }
+}
+
+/// Binds this thread to `engine` until the returned guard drops.
+pub fn scope(engine: JsEngine) -> EngineScope {
+    let previous = ACTIVE_ENGINE.with(|cell| cell.replace(Some(engine)));
+    EngineScope(previous)
+}
+
+pub fn with_engine<T>(engine: JsEngine, f: impl FnOnce() -> T) -> T {
+    let _scope = scope(engine);
+    f()
+}
+
+pub fn active_engine() -> Option<JsEngine> {
+    ACTIVE_ENGINE.with(|cell| cell.borrow().clone())
+}
+
+/// `0` is the bucket used when no engine is bound (library users and tests that
+/// call the JS layer directly).
+fn engine_bucket() -> u64 {
+    active_engine().map_or(0, |engine| engine.id)
+}
+
+fn engine_storage_dir() -> Option<PathBuf> {
+    active_engine().and_then(|engine| engine.storage_dir)
+}
+
+fn engine_http_client() -> HttpClient {
+    active_engine().map_or_else(|| JS_FALLBACK_HTTP.clone(), |engine| engine.http)
 }
 
 pub fn take_explore_intents() -> Vec<(String, String)> {
@@ -155,14 +227,6 @@ pub fn take_explore_intents() -> Vec<(String, String)> {
 
 const MAX_JS_LOGS: usize = 200;
 
-pub fn set_js_storage_dir(dir: impl Into<PathBuf>) {
-    let _ = JS_STORAGE_DIR.set(dir.into());
-}
-
-pub fn set_js_http_client(http: HttpClient) {
-    let _ = JS_DEFAULT_HTTP.set(http);
-}
-
 pub fn with_http_context<T>(http: SourceHttpContext, f: impl FnOnce() -> T) -> T {
     with_thread_local(&ACTIVE_HTTP, Some(http), f)
 }
@@ -177,8 +241,11 @@ pub fn source_http_context(source_url: &str) -> anyhow::Result<SourceHttpContext
             return Ok(http);
         }
     }
-    let http = JS_DEFAULT_HTTP.get().unwrap_or(&JS_FALLBACK_HTTP);
+    let http = engine_http_client();
     let namespace = http.user_ns();
+    if active_engine().is_some_and(|engine| engine.direct) {
+        return http.source_context_direct(&namespace, source_url);
+    }
     http.source_context(&namespace, source_url, None)
 }
 
@@ -350,22 +417,23 @@ fn run_blocking_http<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     })
 }
 
-fn load_js_store() -> HashMap<String, String> {
-    let Some(dir) = JS_STORAGE_DIR.get() else {
-        return HashMap::new();
-    };
-    std::fs::read_to_string(dir.join("js_store.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+/// Runs `f` on the current engine's store, loading it from that engine's
+/// `storageDir` the first time it is touched.
+fn with_store<T>(f: impl FnOnce(&mut HashMap<String, String>) -> T) -> T {
+    let bucket = engine_bucket();
+    let storage_dir = engine_storage_dir();
+    let mut stores = JS_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let store = stores.entry(bucket).or_insert_with(|| {
+        storage_dir
+            .and_then(|dir| std::fs::read_to_string(dir.join("js_store.json")).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    });
+    f(store)
 }
 
 fn store_get(key: &str) -> Option<String> {
-    JS_STORE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-        .cloned()
+    with_store(|store| store.get(key).cloned())
 }
 
 pub fn book_read_config_override(source_url: &str, book_url: &str) -> Option<JsonValue> {
@@ -382,13 +450,20 @@ pub fn book_read_config_override(source_url: &str, book_url: &str) -> Option<Jso
 }
 
 fn store_write(update: impl FnOnce(&mut HashMap<String, String>)) {
-    let mut map = JS_STORE.lock().unwrap_or_else(|e| e.into_inner());
-    update(&mut map);
-    let Some(dir) = JS_STORAGE_DIR.get() else {
+    with_store(update);
+    let Some(dir) = engine_storage_dir() else {
         return;
     };
-    let Ok(text) = serde_json::to_string(&*map) else {
-        return;
+    let bucket = engine_bucket();
+    let text = {
+        let stores = JS_STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = stores.get(&bucket) else {
+            return;
+        };
+        let Ok(text) = serde_json::to_string(store) else {
+            return;
+        };
+        text
     };
     let tmp = dir.join("js_store.json.tmp");
     if std::fs::write(&tmp, text).is_ok() {
@@ -397,10 +472,15 @@ fn store_write(update: impl FnOnce(&mut HashMap<String, String>)) {
 }
 
 fn memory_get(key: &str) -> Option<String> {
-    let map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-    let value = map.get(key).cloned();
+    let bucket = engine_bucket();
+    let value = JS_KV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&bucket)
+        .and_then(|map| map.get(key).cloned());
     if value.is_some() {
-        let mut order = JS_KV_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut orders = JS_KV_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let order = orders.entry(bucket).or_default();
         if let Some(index) = order.iter().position(|item| item == key) {
             order.remove(index);
         }
@@ -413,8 +493,11 @@ fn memory_put(key: String, value: String) {
     if value.len() > JS_KV_MAX_VALUE_BYTES {
         return;
     }
-    let mut map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-    let mut order = JS_KV_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let bucket = engine_bucket();
+    let mut maps = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
+    let map = maps.entry(bucket).or_default();
+    let mut orders = JS_KV_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let order = orders.entry(bucket).or_default();
     if map.insert(key.clone(), value).is_some() {
         if let Some(index) = order.iter().position(|item| item == &key) {
             order.remove(index);
@@ -487,6 +570,78 @@ pub fn eval_js_with_bindings(
         None,
         Some(bindings),
     )
+}
+
+/// What a source's `loginCheckJs` decided to replace in a response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginCheck {
+    pub body: String,
+    pub url: Option<String>,
+    pub status: Option<u16>,
+}
+
+/// Runs `loginCheckJs` the way Legado does: the response arrives as the
+/// `result` binding, the script may rewrite it (or assign a new
+/// `StrResponse`), and whatever it returns replaces the body. Without this a
+/// source that answers `{code: 401}` with a login page keeps returning the
+/// login page as if it were the chapter.
+pub fn login_check_response(
+    script: &str,
+    response: &FetchResponse,
+) -> anyhow::Result<Option<LoginCheck>> {
+    let script = script.trim();
+    if script.is_empty() {
+        return Ok(None);
+    }
+    let mut headers = serde_json::Map::new();
+    for (name, value) in &response.headers {
+        headers
+            .entry(name.clone())
+            .or_insert_with(|| JsonValue::String(value.clone()));
+    }
+    let envelope = json!({
+        "body": response.body,
+        "url": response.url,
+        "code": response.status,
+        "headers": headers,
+        "isSuccessful": response.is_successful,
+    });
+    // `java.url()` and `result.raw()` read this instead of the bindings.
+    if let Ok(raw) = serde_json::to_string(&envelope) {
+        set_last_response(&raw);
+    }
+    let mut bindings = HashMap::new();
+    bindings.insert("result".to_string(), resp_binding(&envelope));
+    let output = eval_js_with_bindings(script, &response.body, &response.url, &bindings)?;
+    Ok(parse_login_check(&output, response))
+}
+
+fn parse_login_check(output: &str, response: &FetchResponse) -> Option<LoginCheck> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() || trimmed == "undefined" || trimmed == "null" {
+        return None;
+    }
+    if let Ok(JsonValue::Object(map)) = serde_json::from_str::<JsonValue>(trimmed) {
+        let body = map.get("body").and_then(JsonValue::as_str)?.to_string();
+        return Some(LoginCheck {
+            body,
+            url: map
+                .get("url")
+                .and_then(JsonValue::as_str)
+                .filter(|url| !url.trim().is_empty())
+                .map(str::to_string),
+            status: map
+                .get("code")
+                .and_then(JsonValue::as_u64)
+                .map(|code| code.min(u16::MAX as u64) as u16),
+        });
+    }
+    // Some scripts hand back the body itself (e.g. `result = result.body()`).
+    (trimmed != response.body.trim()).then(|| LoginCheck {
+        body: trimmed.to_string(),
+        url: None,
+        status: None,
+    })
 }
 
 pub fn eval_js_search_with_source(
@@ -2580,15 +2735,22 @@ const JS_PRELUDE: &str = r#"(function (g) {
 "#;
 
 struct CachedJsContext {
+    /// Which engine built this context: two handles sharing one thread must not
+    /// share globals, even when their source and jsLib are identical.
+    engine: u64,
     lib_key: String,
     context: Context,
 }
 
 thread_local! {
-    static JS_CONTEXT: RefCell<Option<CachedJsContext>> = const { RefCell::new(None) };
+    static JS_CONTEXT: RefCell<Vec<CachedJsContext>> = const { RefCell::new(Vec::new()) };
     static JS_EVAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static JS_SCRIPT_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
+
+/// How many warm contexts one thread keeps. Two handles used alternately on the
+/// same thread would otherwise re-evaluate their jsLib on every call.
+const JS_CONTEXT_CACHE: usize = 4;
 
 const JS_SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -2645,7 +2807,8 @@ struct EvalDepthGuard;
 
 #[cfg(test)]
 fn cached_js_lib_key() -> Option<String> {
-    JS_CONTEXT.with(|cell| cell.borrow().as_ref().map(|entry| entry.lib_key.clone()))
+    // The most recently used context is last.
+    JS_CONTEXT.with(|cell| cell.borrow().last().map(|entry| entry.lib_key.clone()))
 }
 impl Drop for EvalDepthGuard {
     fn drop(&mut self) {
@@ -2670,12 +2833,17 @@ fn with_reusable_context<T>(
         return context.with(|ctx| f(ctx, true));
     }
 
+    let engine = engine_bucket();
     let cached = JS_CONTEXT.with(|cell| {
-        let slot = cell.borrow();
-        match slot.as_ref() {
-            Some(entry) if entry.lib_key == lib_key => Some(entry.context.clone()),
-            _ => None,
-        }
+        let mut slot = cell.borrow_mut();
+        let index = slot
+            .iter()
+            .position(|entry| entry.engine == engine && entry.lib_key == lib_key)?;
+        // Touch the entry: most recently used goes last.
+        let entry = slot.remove(index);
+        let context = entry.context.clone();
+        slot.push(entry);
+        Some(context)
     });
 
     let (context, initialize) = match cached {
@@ -2686,10 +2854,15 @@ fn with_reusable_context<T>(
             install_interrupt_handler(&runtime);
             let context = Context::full(&runtime)?;
             JS_CONTEXT.with(|cell| {
-                *cell.borrow_mut() = Some(CachedJsContext {
+                let mut slot = cell.borrow_mut();
+                slot.push(CachedJsContext {
+                    engine,
                     lib_key: lib_key.to_string(),
                     context: context.clone(),
                 });
+                while slot.len() > JS_CONTEXT_CACHE {
+                    slot.remove(0);
+                }
             });
             (context, true)
         }
@@ -2697,9 +2870,8 @@ fn with_reusable_context<T>(
 
     let result = context.with(|ctx| f(ctx, initialize));
     if result.is_err() {
-        JS_CONTEXT.with(|cell| {
-            *cell.borrow_mut() = None;
-        });
+        // One broken script must not leave a half-initialized context behind.
+        JS_CONTEXT.with(|cell| cell.borrow_mut().clear());
     }
     match result {
         Err(error) => Err(stop_reason().unwrap_or(error)),
@@ -3150,9 +3322,9 @@ fn eval_js_inner_with_source(
         )?;
         java_obj.set(
             "androidId",
-            Func::new(|| -> String { JS_DEVICE_ID.clone() }),
+            Func::new(|| -> String { device_id() }),
         )?;
-        java_obj.set("getAndroidId", Func::new(|| -> String { JS_DEVICE_ID.clone() }))?;
+        java_obj.set("getAndroidId", Func::new(|| -> String { device_id() }))?;
         java_obj.set("getWebViewUA", Func::new(|| -> String { DEFAULT_JS_USER_AGENT.to_string() }))?;
         let content_input = input_value.to_string();
         java_obj.set(
@@ -3431,7 +3603,21 @@ fn eval_js_inner_with_source(
         }
 
         eval_script(ctx.clone(), "globalThis.__inputSnapshot = result; undefined")?;
-        let v = eval_script(ctx.clone(), &format!("{{\n{script}\n}}"))?;
+        // Legado runs a rule script as a function body, so `@js:return x;` works
+        // there. Our block form rejects the top-level `return`, which used to
+        // turn a whole class of sources into empty results; retry as a function
+        // body before giving up.
+        let v = match eval_script(ctx.clone(), &format!("{{\n{script}\n}}")) {
+            Ok(value) => value,
+            Err(error) => {
+                let message = error.to_string();
+                if message.contains("return") {
+                    eval_script(ctx.clone(), &format!("(function() {{\n{script}\n}})()"))?
+                } else {
+                    return Err(error);
+                }
+            }
+        };
         let v = if v.is_undefined() || v.is_null() {
             eval_script(
                 ctx.clone(),
@@ -4315,7 +4501,7 @@ fn active_js_lib_script() -> String {
     let Some(js_lib) = js_lib.filter(|value| !value.trim().is_empty()) else {
         return String::new();
     };
-    let cache_key = md5_hex(&js_lib);
+    let cache_key = (engine_bucket(), md5_hex(&js_lib));
     if let Some(cached) = JS_LIB_CACHE
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -4362,7 +4548,7 @@ fn compile_js_lib(js_lib: &str) -> (String, bool) {
 }
 
 fn js_lib_cache_path(url: &str) -> Option<PathBuf> {
-    JS_STORAGE_DIR.get().map(|dir| {
+    engine_storage_dir().map(|dir| {
         dir.join("cache")
             .join("jslib")
             .join(format!("{}.js", md5_hex(url)))
@@ -6638,6 +6824,50 @@ mod tests {
             vec![0xFF, 0xFE, 0x01, 0x00],
             "逐字节异或必须按原始字节算"
         );
+    }
+
+    #[test]
+    fn a_rule_script_may_return_like_legado_allows() {
+        let source = BookSource {
+            book_source_name: "return".to_string(),
+            book_source_url: "https://return.example".to_string(),
+            ..Default::default()
+        };
+        let value = with_source(&source, || {
+            eval_js("return result.toUpperCase();", "abc", "")
+        })
+        .expect("a top-level return must work");
+        assert_eq!(value, "ABC");
+    }
+
+    #[test]
+    fn a_rule_script_without_return_still_answers_its_expression() {
+        let source = BookSource {
+            book_source_name: "expr".to_string(),
+            book_source_url: "https://expr.example".to_string(),
+            ..Default::default()
+        };
+        let value = with_source(&source, || eval_js("result + '!'", "abc", ""))
+            .expect("an expression must keep working");
+        assert_eq!(value, "abc!");
+    }
+
+    #[test]
+    fn a_rule_script_with_variables_and_return_runs_as_a_function_body() {
+        let source = BookSource {
+            book_source_name: "body".to_string(),
+            book_source_url: "https://body.example".to_string(),
+            ..Default::default()
+        };
+        let value = with_source(&source, || {
+            eval_js(
+                "var parts = result.split('|');\nvar last = parts[parts.length - 1];\nreturn last.trim();",
+                "a | b | c ",
+                "",
+            )
+        })
+        .expect("a multi-statement body must work");
+        assert_eq!(value, "c");
     }
 
     #[test]

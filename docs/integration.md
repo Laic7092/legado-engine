@@ -16,8 +16,9 @@ C ABI 是主接口；Web 用单文件 HTTP 服务（规划）。部署、`/v1`�
 LegadoEngine *engine = legado_open("{\"storageDir\":\"/path/to/legado\"}");
 if (!engine) { /* legado_last_error(NULL) */ }
 
-const char *json = legado_search(engine, source_json, key, 1);
+char *json = legado_search(engine, source_json, key, 1);
 if (!json) { /* legado_last_error(engine) */ }
+legado_free(json);
 
 legado_close(engine);
 ```
@@ -27,11 +28,12 @@ legado_close(engine);
 
 ## 内存与线程
 
-- 返回的 `const char *` 归引擎所有，在下一次同线程调用前有效；跨调用保留需复制。
-  `legado_sources` 没有 handle，其指针在下一次 `legado_sources` 调用前有效。
+- 每个非 `NULL` 的 `char *` 都是拷贝，**归调用方所有**，用完调 `legado_free()`；
+  `legado_image` 的字节用 `legado_free_bytes(ptr, len)`。传 `NULL` 给两者都是空操作。
+  因此多个返回值可以同时持有，失败也不会弄脏上一个结果。
+- `legado_last_error` / `legado_last_error_code` 同样是拷贝，也要释放。
 - 同一 handle 可从多线程并发调用，无需加锁。JS 上下文、当前书源、请求上下文是
-  thread-local；cookie / HTTP / JS 存储加锁。返回值与 `legado_last_error` 按线程
-  各存一份。
+  thread-local；cookie / HTTP / JS 存储加锁。错误状态按线程各存一份。
 - `legado_search` / `legado_toc` / `legado_content` 会发 HTTP 并执行 JS，不要放在
   UI 线程；多个书源可直接并发调用同一 handle。
 
@@ -39,6 +41,17 @@ legado_close(engine);
 
 ```c
 legado_cancel(engine);   /* 任意线程 */
+```
+
+想只叫停某一路调用（例如用户在下载队列里取消一本书），用作用域：
+
+```c
+/* 在跑调用的线程上创建，任意线程叫停，仍在该线程释放 */
+LegadoCancel *scope = legado_cancel_scope_new(engine);
+/* 另一个线程 */
+legado_cancel_scope_cancel(scope);
+/* 调用返回后 */
+legado_cancel_scope_free(scope);
 ```
 
 被取消的调用返回 `NULL`，`legado_last_error` 恰为 `LEGADO_CANCELLED`
@@ -53,8 +66,8 @@ if (!json) {
 ```
 
 - 只影响进行中的调用；之后的调用照常，无需重置。
-- 同一 handle 上的并发调用会被一起叫停。多个 handle 的 JS 状态目前不隔离，
-  单进程建议一个 handle。
+- `legado_cancel` 叫停整个 handle 上所有进行中的调用；`legado_cancel_scope_cancel`
+  只叫停绑定到该作用域的调用，其他线程的调用继续跑。两者都不会污染下一次调用。
 - 检查点：HTTP 发送、读 body、重试退避、`concurrentRate` 排队、书源脚本、
   下载落盘前（取消时不写文件）。
 - 已写出的字节不会回滚；落盘之后的取消不影响文件完整性。
@@ -104,6 +117,40 @@ if (!json) {
 浏览器宿主用单文件 HTTP 服务（见 [`deployment.md`](deployment.md)），不要把引擎
 塞进浏览器。运行时切换代理仍待补，见 [`roadmap.md`](roadmap.md)。
 
+## 漫画源与图片
+
+`bookSourceType: 2` 的源走同一套搜索 / 目录，正文阶段返回图片：
+
+```c
+char *json = legado_content_ex(engine, source_json, book_json, chapter_json);
+/* {"images": ["http://…/1.jpg", …], "nextUrl": "…", "warnings": []} */
+```
+
+`legado_content` 为兼容老宿主返回换行拼接的地址。取图交给 `legado_image`
+（带书源 header / cookie / 代理，`referer` 可传章节页地址）：
+
+```c
+size_t len = 0;
+uint8_t *png = legado_image(engine, source_json, url, page_url, &len);
+/* …播放/显示… */
+legado_free_bytes(png, len);
+```
+
+封面的 `coverDecodeJs` 用 `legado_cover`，正文里的 `imageDecode` / `imageStyle`
+由引擎在返回文本前应用。
+
+## 朗读（HTTP TTS）
+
+`legado_tts_request` 只做规则求值，不碰音频：
+
+```c
+char *req = legado_tts_request(engine, tts_json, "第一章 正文", 5);
+/* {"url": "https://…", "method": "GET", "headers": {…}, "body": null} */
+```
+
+宿主按 `url` / `method` / `headers` / `body` 发请求，拿到的字节按 `contentType`
+播放；`charset` 用于响应文本类接口。切句、播放、变速都在宿主侧。
+
 ## 输入格式
 
 - `source_json`：单个 Legado 书源对象。
@@ -121,14 +168,19 @@ if (!json) {
 int main(void) {
     LegadoEngine *engine = legado_open("{\"direct\":true}");
     if (!engine) {
-        fprintf(stderr, "%s\n", legado_last_error(NULL));
+        char *why = legado_last_error(NULL);
+        fprintf(stderr, "%s\n", why);
+        legado_free(why);
         return 1;
     }
-    const char *books = legado_search(engine, source_json, "我的", 1);
+    char *books = legado_search(engine, source_json, "我的", 1);
     if (!books) {
-        fprintf(stderr, "%s\n", legado_last_error(engine));
+        char *why = legado_last_error(engine);
+        fprintf(stderr, "%s\n", why);
+        legado_free(why);
     } else {
         puts(books);
+        legado_free(books);
     }
     legado_close(engine);
 }
@@ -229,11 +281,18 @@ const char *body = legado_rss_content(engine, rss_json, article_json);
 
 ```asuka
 extern type LegadoEngine with release legado_close
+extern type LegadoCancel with release legado_cancel_scope_free
 
 extern fn legado_open(config: CString) -> LegadoEngine?
 extern fn legado_close(engine: LegadoEngine)
 extern fn legado_cancel(engine: LegadoEngine)
+extern fn legado_cancel_scope_new(engine: LegadoEngine) -> LegadoCancel?
+extern fn legado_cancel_scope_cancel(scope: LegadoCancel)
+extern fn legado_cancel_scope_free(scope: LegadoCancel)
+extern fn legado_free(text: CString)
 extern fn legado_last_error(engine: LegadoEngine) -> CString
+extern fn legado_last_error_code(engine: LegadoEngine) -> CString
+extern fn legado_cover(engine: LegadoEngine, source: CString, coverUrl: CString) -> CString?
 
 extern fn legado_sources(json: CString) -> CString?
 

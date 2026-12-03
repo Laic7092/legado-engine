@@ -19,10 +19,9 @@ pub struct LegadoEngine {
 }
 
 thread_local! {
-    static RESULT: RefCell<CString> = RefCell::new(CString::default());
-    static SOURCES_RESULT: RefCell<CString> = RefCell::new(CString::default());
-    static RSS_SOURCES_RESULT: RefCell<CString> = RefCell::new(CString::default());
-    static ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static ERROR: RefCell<String> = const { RefCell::new(String::new()) };
+    /// `crate::error::Code::as_str` of the last failure, `""` after a success.
+    static ERROR_CODE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -44,28 +43,24 @@ fn text<'a>(p: *const c_char, what: &str) -> anyhow::Result<&'a str> {
         .map_err(|_| anyhow::anyhow!("{what} is not UTF-8"))
 }
 
-fn answer(value: String) -> *const c_char {
-    let text = CString::new(value.replace('\0', "")).unwrap_or_default();
-    RESULT.with(|cell| {
-        *cell.borrow_mut() = text;
-        cell.borrow().as_ptr()
-    })
+fn clear_error() {
+    ERROR.with(|cell| cell.borrow_mut().clear());
+    ERROR_CODE.with(|cell| cell.borrow_mut().clear());
 }
 
-fn static_answer(value: String) -> *const c_char {
-    let text = CString::new(value.replace('\0', "")).unwrap_or_default();
-    SOURCES_RESULT.with(|cell| {
-        *cell.borrow_mut() = text;
-        cell.borrow().as_ptr()
-    })
+/// Hands the host a string it owns. `legado_free` releases it; the previous
+/// contract (a thread-local buffer that died on the next call) is gone, so two
+/// answers can be held at once.
+fn owned(value: String) -> *mut c_char {
+    match CString::new(value.replace('\0', "")) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
-fn rss_answer(value: String) -> *const c_char {
-    let text = CString::new(value.replace('\0', "")).unwrap_or_default();
-    RSS_SOURCES_RESULT.with(|cell| {
-        *cell.borrow_mut() = text;
-        cell.borrow().as_ptr()
-    })
+fn answer(value: String) -> *mut c_char {
+    clear_error();
+    owned(value)
 }
 
 fn source(json: &str) -> anyhow::Result<BookSource> {
@@ -81,8 +76,16 @@ fn error_message(error: &anyhow::Error) -> String {
 }
 
 fn set_error(message: impl std::fmt::Display) {
-    let value = CString::new(message.to_string().replace('\0', "")).unwrap_or_default();
-    ERROR.with(|cell| *cell.borrow_mut() = value);
+    set_error_with_code(message, crate::error::Code::Internal);
+}
+
+fn set_error_with_code(message: impl std::fmt::Display, code: crate::error::Code) {
+    ERROR.with(|cell| *cell.borrow_mut() = message.to_string().replace('\0', ""));
+    ERROR_CODE.with(|cell| *cell.borrow_mut() = code.as_str().to_string());
+}
+
+fn set_error_from(error: &anyhow::Error) {
+    set_error_with_code(error_message(error), crate::error::classify(error));
 }
 
 fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
@@ -93,58 +96,60 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "unknown panic".to_string())
 }
 
-fn settled<T: serde::Serialize>(result: std::thread::Result<anyhow::Result<T>>) -> *const c_char {
+fn settled<T: serde::Serialize>(result: std::thread::Result<anyhow::Result<T>>) -> *mut c_char {
     match result {
         Ok(Ok(value)) => match serde_json::to_string(&value) {
             Ok(json) => answer(json),
             Err(error) => {
                 set_error(format!("serialize the result: {error}"));
-                std::ptr::null()
+                std::ptr::null_mut()
             }
         },
         Ok(Err(error)) => {
-            set_error(error_message(&error));
-            std::ptr::null()
+            set_error_from(&error);
+            std::ptr::null_mut()
         }
         Err(panic) => {
             set_error(format!("engine panic: {}", panic_message(&*panic)));
-            std::ptr::null()
+            std::ptr::null_mut()
         }
     }
 }
 
-fn settled_text(result: std::thread::Result<anyhow::Result<String>>) -> *const c_char {
+fn settled_text(result: std::thread::Result<anyhow::Result<String>>) -> *mut c_char {
     match result {
         Ok(Ok(value)) => answer(value),
         Ok(Err(error)) => {
-            set_error(error_message(&error));
-            std::ptr::null()
+            set_error_from(&error);
+            std::ptr::null_mut()
         }
         Err(panic) => {
             set_error(format!("engine panic: {}", panic_message(&*panic)));
-            std::ptr::null()
+            std::ptr::null_mut()
         }
     }
 }
 
-fn run_json<T, F>(engine: *mut LegadoEngine, f: F) -> *const c_char
+fn run_json<T, F>(engine: *mut LegadoEngine, f: F) -> *mut c_char
 where
     T: serde::Serialize,
     F: FnOnce(&LegadoEngine) -> anyhow::Result<T>,
 {
     if engine.is_null() {
-        return std::ptr::null();
+        set_error("the engine handle is NULL");
+        return std::ptr::null_mut();
     }
     let engine = unsafe { &*engine };
     settled(catch_unwind(AssertUnwindSafe(|| f(engine))))
 }
 
-fn run_text<F>(engine: *mut LegadoEngine, f: F) -> *const c_char
+fn run_text<F>(engine: *mut LegadoEngine, f: F) -> *mut c_char
 where
     F: FnOnce(&LegadoEngine) -> anyhow::Result<String>,
 {
     if engine.is_null() {
-        return std::ptr::null();
+        set_error("the engine handle is NULL");
+        return std::ptr::null_mut();
     }
     let engine = unsafe { &*engine };
     settled_text(catch_unwind(AssertUnwindSafe(|| f(engine))))
@@ -158,10 +163,81 @@ pub extern "C" fn legado_cancel(engine: *mut LegadoEngine) {
     unsafe { &*engine }.inner.cancel();
 }
 
+/// A copy the host owns, like every other string this library returns.
+/// A cancellation scope for one call. Create it on the thread that will run the
+/// call, cancel it from any thread, free it on the thread that created it.
+pub struct LegadoCancel {
+    token: std::sync::Arc<crate::cancel::CancelToken>,
+    _bound: crate::cancel::Bound,
+}
+
+/// Binds a fresh token to the calling thread. Every call started on this thread
+/// until `legado_cancel_scope_free` watches it too, so
+/// `legado_cancel_scope_cancel` stops exactly those calls and leaves the rest of
+/// the engine alone. The engine-wide `legado_cancel` still stops them as well.
 #[no_mangle]
-pub extern "C" fn legado_version() -> *const c_char {
-    static VERSION: &[u8] = concat!("legado-engine ", env!("CARGO_PKG_VERSION"), "\0").as_bytes();
-    VERSION.as_ptr() as *const c_char
+pub extern "C" fn legado_cancel_scope_new(engine: *mut LegadoEngine) -> *mut LegadoCancel {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let token = crate::cancel::CancelToken::new();
+    let bound = crate::cancel::bind(token.clone());
+    Box::into_raw(Box::new(LegadoCancel {
+        token,
+        _bound: bound,
+    }))
+}
+
+/// Stops the calls bound to this scope. Safe to call while they run, and from
+/// another thread. One-shot, like `legado_cancel`.
+#[no_mangle]
+pub extern "C" fn legado_cancel_scope_cancel(scope: *mut LegadoCancel) {
+    if scope.is_null() {
+        return;
+    }
+    unsafe { &*scope }.token.cancel();
+}
+
+#[no_mangle]
+pub extern "C" fn legado_cancel_scope_free(scope: *mut LegadoCancel) {
+    if scope.is_null() {
+        return;
+    }
+    unsafe { drop(Box::from_raw(scope)) };
+}
+
+#[no_mangle]
+pub extern "C" fn legado_version() -> *mut c_char {
+    owned(concat!("legado-engine ", env!("CARGO_PKG_VERSION")).to_string())
+}
+
+/// Releases a string returned by this library. `NULL` is a no-op, so hosts can
+/// call it unconditionally.
+///
+/// # Safety
+///
+/// `text` must be a pointer this library handed out and not freed yet. Freeing
+/// it twice, or freeing a string literal, is undefined behaviour.
+#[no_mangle]
+pub unsafe extern "C" fn legado_free(text: *mut c_char) {
+    if text.is_null() {
+        return;
+    }
+    drop(unsafe { CString::from_raw(text) });
+}
+
+/// Releases a byte buffer returned by `legado_image`.
+///
+/// # Safety
+///
+/// `data`/`len` must be exactly the pair `legado_image` produced, and freed
+/// once. A different `len` corrupts the heap.
+#[no_mangle]
+pub unsafe extern "C" fn legado_free_bytes(data: *mut u8, len: usize) {
+    if data.is_null() {
+        return;
+    }
+    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, len)) });
 }
 
 #[no_mangle]
@@ -217,11 +293,15 @@ struct SourceSummary {
     comment: String,
     search_url: String,
     explore_url: String,
+    /// The discover page's filter panel (`exploreScreen`), so a host can draw it
+    /// without re-implementing Legado's schema.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explore_screen: Option<serde_json::Value>,
     has_js: bool,
 }
 
 #[no_mangle]
-pub extern "C" fn legado_sources(json: *const c_char) -> *const c_char {
+pub extern "C" fn legado_sources(json: *const c_char) -> *mut c_char {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let text = text(json, "json")?;
         let value: serde_json::Value =
@@ -263,6 +343,15 @@ pub extern "C" fn legado_sources(json: *const c_char) -> *const c_char {
                 comment: source.book_source_comment.clone().unwrap_or_default(),
                 search_url: source.search_url.clone().unwrap_or_default(),
                 explore_url: source.explore_url.clone().unwrap_or_default(),
+                explore_screen: source
+                    .explore_screen
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|screen| !screen.is_empty())
+                    .map(|screen| {
+                        serde_json::from_str(screen)
+                            .unwrap_or_else(|_| serde_json::Value::String(screen.to_string()))
+                    }),
                 has_js,
             });
         }
@@ -273,22 +362,112 @@ pub extern "C" fn legado_sources(json: *const c_char) -> *const c_char {
     }));
     match result {
         Ok(Ok(values)) => {
-            static_answer(serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string()))
+            answer(serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string()))
         }
         Ok(Err(error)) => {
             set_error(error);
-            std::ptr::null()
+            std::ptr::null_mut()
         }
         Err(_) => {
             set_error("panic while parsing sources");
-            std::ptr::null()
+            std::ptr::null_mut()
         }
     }
 }
 
+/// The last failure on this thread, empty after a successful call. Owned: free it.
 #[no_mangle]
-pub extern "C" fn legado_last_error(_engine: *const LegadoEngine) -> *const c_char {
-    ERROR.with(|cell| cell.borrow().as_ptr())
+pub extern "C" fn legado_last_error(_engine: *const LegadoEngine) -> *mut c_char {
+    owned(ERROR.with(|cell| cell.borrow().clone()))
+}
+
+/// `{"supported": bool, "issues": [...], "warnings": [...]}` for one source or
+/// an array of sources: what this engine can and cannot do with them.
+#[no_mangle]
+pub extern "C" fn legado_validate_source(json: *const c_char) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let text = text(json, "json")?;
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|error| anyhow::anyhow!("source JSON: {error}"))?;
+        let values: Vec<serde_json::Value> = match value {
+            serde_json::Value::Array(values) => values,
+            other => vec![other],
+        };
+        let mut out = Vec::new();
+        for value in values {
+            let source = crate::model::book_source::book_source_from_value(value)?;
+            out.push(source.check_support());
+        }
+        anyhow::ensure!(!out.is_empty(), "this JSON has no book sources");
+        Ok(out)
+    }));
+    match result {
+        Ok(Ok(values)) => {
+            answer(serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string()))
+        }
+        Ok(Err(error)) => {
+            set_error_from(&error);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_error("panic while validating sources");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// `cancelled` / `timeout` / `network` / `http_status` / `rule` / `login` /
+/// `config` / `unsupported` / `internal`, or `""` after a successful call.
+/// Hosts use it instead of pattern-matching `legado_last_error` prose.
+#[no_mangle]
+pub extern "C" fn legado_last_error_code(_engine: *const LegadoEngine) -> *mut c_char {
+    owned(ERROR_CODE.with(|cell| cell.borrow().clone()))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EventIntent {
+    kind: String,
+    value: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Events {
+    logs: Vec<String>,
+    login: crate::parser::js::LoginEffects,
+    explore: Vec<EventIntent>,
+    warnings: Vec<String>,
+}
+
+/// Everything the engine wanted to tell the host but had no channel for:
+/// `java.log` output, login and refresh intents (`source.login()`,
+/// `java.reLoginView()`, `java.refreshExplore()`), explore actions
+/// (`java.open`, `java.searchBook`, `java.openBook`) and warnings.
+///
+/// Taking them clears them. Reads this thread's state like every other call.
+#[no_mangle]
+pub extern "C" fn legado_take_events(engine: *mut LegadoEngine) -> *mut c_char {
+    if engine.is_null() {
+        set_error("the engine handle is NULL");
+        return std::ptr::null_mut();
+    }
+    let events = Events {
+        logs: crate::parser::js::take_js_logs(),
+        login: crate::parser::js::take_login_effects(),
+        explore: crate::parser::js::take_explore_intents()
+            .into_iter()
+            .map(|(kind, value)| EventIntent { kind, value })
+            .collect(),
+        warnings: crate::warning::take(),
+    };
+    match serde_json::to_string(&events) {
+        Ok(json) => answer(json),
+        Err(error) => {
+            set_error(format!("serialize the events: {error}"));
+            std::ptr::null_mut()
+        }
+    }
 }
 
 #[no_mangle]
@@ -297,7 +476,7 @@ pub extern "C" fn legado_search(
     source_json: *const c_char,
     key: *const c_char,
     page: i32,
-) -> *const c_char {
+) -> *mut c_char {
     run_json(engine, |engine| {
         let source = source(text(source_json, "source_json")?)?;
         let key = text(key, "key")?;
@@ -310,7 +489,7 @@ pub extern "C" fn legado_explore(
     engine: *mut LegadoEngine,
     source_json: *const c_char,
     url: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     run_json(engine, |engine| {
         let source = source(text(source_json, "source_json")?)?;
         let url = text(url, "url")?;
@@ -325,7 +504,7 @@ pub extern "C" fn legado_explore_page(
     url: *const c_char,
     key: *const c_char,
     page: i32,
-) -> *const c_char {
+) -> *mut c_char {
     run_json(engine, |engine| {
         let source = source(text(source_json, "source_json")?)?;
         let url = text(url, "url")?;
@@ -339,7 +518,7 @@ pub extern "C" fn legado_info(
     engine: *mut LegadoEngine,
     source_json: *const c_char,
     book_url: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     run_json(engine, |engine| {
         let source = source(text(source_json, "source_json")?)?;
         let book_url = text(book_url, "book_url")?;
@@ -352,12 +531,28 @@ pub extern "C" fn legado_toc(
     engine: *mut LegadoEngine,
     source_json: *const c_char,
     book_json: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     run_json(engine, |engine| {
         let source = source(text(source_json, "source_json")?)?;
         let book: Book = serde_json::from_str(text(book_json, "book_json")?)
             .map_err(|error| anyhow::anyhow!("book JSON: {error}"))?;
         engine.inner.toc(&source, &book)
+    })
+}
+
+/// `{"chapters": [...], "truncated": bool, "warnings": [...]}` — the shape
+/// `legado_toc` cannot express: it stops at its page cap and says nothing.
+#[no_mangle]
+pub extern "C" fn legado_toc_ex(
+    engine: *mut LegadoEngine,
+    source_json: *const c_char,
+    book_json: *const c_char,
+) -> *mut c_char {
+    run_json(engine, |engine| {
+        let source = source(text(source_json, "source_json")?)?;
+        let book: Book = serde_json::from_str(text(book_json, "book_json")?)
+            .map_err(|error| anyhow::anyhow!("book JSON: {error}"))?;
+        engine.inner.toc_outcome(&source, &book)
     })
 }
 
@@ -367,7 +562,7 @@ pub extern "C" fn legado_content(
     source_json: *const c_char,
     book_json: *const c_char,
     chapter_json: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     run_text(engine, |engine| {
         let source = source(text(source_json, "source_json")?)?;
         let book: Book = serde_json::from_str(text(book_json, "book_json")?)
@@ -378,13 +573,120 @@ pub extern "C" fn legado_content(
     })
 }
 
+/// `{"text": ..., "title": ..., "images": [...], "nextUrl": ...,
+/// "truncated": bool, "warnings": [...]}` — `nextUrl` is the page the cap
+/// stopped at, empty when the chapter ended; `images` is filled for comic
+/// sources (`bookSourceType: 2`).
+#[no_mangle]
+pub extern "C" fn legado_content_ex(
+    engine: *mut LegadoEngine,
+    source_json: *const c_char,
+    book_json: *const c_char,
+    chapter_json: *const c_char,
+) -> *mut c_char {
+    run_json(engine, |engine| {
+        let source = source(text(source_json, "source_json")?)?;
+        let book: Book = serde_json::from_str(text(book_json, "book_json")?)
+            .map_err(|error| anyhow::anyhow!("book JSON: {error}"))?;
+        let chapter: BookChapter = serde_json::from_str(text(chapter_json, "chapter_json")?)
+            .map_err(|error| anyhow::anyhow!("chapter JSON: {error}"))?;
+        engine.inner.content_outcome(&source, &book, &chapter)
+    })
+}
+
+/// `coverDecodeJs` applied to a cover URL: encrypted, signed and CDN-rewritten
+/// covers come back as the URL an image loader can actually use.
+#[no_mangle]
+pub extern "C" fn legado_cover(
+    engine: *mut LegadoEngine,
+    source_json: *const c_char,
+    cover_url: *const c_char,
+) -> *mut c_char {
+    run_text(engine, |engine| {
+        let source = source(text(source_json, "source_json")?)?;
+        engine.inner.cover(&source, text(cover_url, "cover_url")?)
+    })
+}
+
+/// The image's bytes, fetched with the source's headers, cookies and proxy.
+/// `out_len` receives the length; release the buffer with
+/// `legado_free_bytes(ptr, len)`. Returns NULL on failure (and sets `out_len`
+/// to 0), so a host never has to guess whether it owns anything.
+#[no_mangle]
+pub extern "C" fn legado_image(
+    engine: *mut LegadoEngine,
+    source_json: *const c_char,
+    url: *const c_char,
+    referer: *const c_char,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    if engine.is_null() {
+        set_error("the engine handle is NULL");
+        return std::ptr::null_mut();
+    }
+    let handle = unsafe { &*engine };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let source = source(text(source_json, "source_json")?)?;
+        let url = text(url, "url")?;
+        let referer = if referer.is_null() {
+            None
+        } else {
+            Some(text(referer, "referer")?)
+        };
+        handle.inner.image(&source, url, referer)
+    }));
+    match result {
+        Ok(Ok(image)) => {
+            clear_error();
+            let bytes = image.bytes.into_boxed_slice();
+            let len = bytes.len();
+            let data = Box::into_raw(bytes) as *mut u8;
+            if !out_len.is_null() {
+                unsafe { *out_len = len };
+            }
+            data
+        }
+        Ok(Err(error)) => {
+            set_error_from(&error);
+            std::ptr::null_mut()
+        }
+        Err(panic) => {
+            set_error(format!("engine panic: {}", panic_message(&*panic)));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Renders an HTTP TTS engine for a piece of text:
+/// `{"url": ..., "method": ..., "headers": {...}, "body": ..., "charset": ...}`.
+/// The host fetches that URL and plays the audio; `speed` is `speakSpeed`
+/// (Legado's default is 5). Requires `engine` for the script sandbox.
+#[no_mangle]
+pub extern "C" fn legado_tts_request(
+    engine: *mut LegadoEngine,
+    tts_json: *const c_char,
+    spoken: *const c_char,
+    speed: i32,
+) -> *mut c_char {
+    run_json(engine, |engine| {
+        let tts: crate::model::http_tts::HttpTts =
+            serde_json::from_str(text(tts_json, "tts_json")?)
+                .map_err(|error| anyhow::anyhow!("tts JSON: {error}"))?;
+        let speak_text = text(spoken, "text")?;
+        engine.inner.tts_request(&tts, speak_text, speed as i64)
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn legado_download(
     engine: *mut LegadoEngine,
     source_json: *const c_char,
     url: *const c_char,
     dest_path: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     run_json(engine, |engine| {
         let source = source(text(source_json, "source_json")?)?;
         let url = text(url, "url")?;
@@ -405,7 +707,7 @@ pub extern "C" fn legado_eval(
     script: *const c_char,
     input: *const c_char,
     base_url: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     run_text(engine, |engine| {
         let source = source(text(source_json, "source_json")?)?;
         let script = text(script, "script")?;
@@ -428,7 +730,7 @@ pub extern "C" fn legado_cookie_header(
     engine: *mut LegadoEngine,
     source_json: *const c_char,
     url: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     run_text(engine, |engine| {
         let source = source(text(source_json, "source_json")?)?;
         let url = text(url, "url")?;
@@ -442,7 +744,7 @@ pub extern "C" fn legado_set_cookie(
     source_json: *const c_char,
     url: *const c_char,
     cookie: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     run_text(engine, |engine| {
         let source = source(text(source_json, "source_json")?)?;
         let url = text(url, "url")?;
@@ -459,7 +761,7 @@ pub extern "C" fn legado_eval_rule(
     rule: *const c_char,
     body: *const c_char,
     base_url: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     run_text(engine, |engine| {
         let source = source(text(source_json, "source_json")?)?;
         let rule = text(rule, "rule")?;
@@ -470,7 +772,7 @@ pub extern "C" fn legado_eval_rule(
 }
 
 #[no_mangle]
-pub extern "C" fn legado_import(engine: *mut LegadoEngine, raw: *const c_char) -> *const c_char {
+pub extern "C" fn legado_import(engine: *mut LegadoEngine, raw: *const c_char) -> *mut c_char {
     let handle = if engine.is_null() {
         None
     } else {
@@ -491,7 +793,7 @@ pub extern "C" fn legado_replace(
     body: *const c_char,
     context_json: *const c_char,
     target: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     settled(catch_unwind(AssertUnwindSafe(|| {
         let rules: Vec<crate::model::replace_rule::ReplaceRule> =
             serde_json::from_str(text(rules_json, "rules_json")?)
@@ -537,7 +839,7 @@ struct RssSourceSummary {
 }
 
 #[no_mangle]
-pub extern "C" fn legado_rss_sources(json: *const c_char) -> *const c_char {
+pub extern "C" fn legado_rss_sources(json: *const c_char) -> *mut c_char {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let body = text(json, "json")?;
         let value: serde_json::Value =
@@ -582,16 +884,14 @@ pub extern "C" fn legado_rss_sources(json: *const c_char) -> *const c_char {
         Ok(out)
     }));
     match result {
-        Ok(Ok(values)) => {
-            rss_answer(serde_json::to_string(&values).unwrap_or_else(|_| "[]".into()))
-        }
+        Ok(Ok(values)) => answer(serde_json::to_string(&values).unwrap_or_else(|_| "[]".into())),
         Ok(Err(error)) => {
             set_error(error);
-            std::ptr::null()
+            std::ptr::null_mut()
         }
         Err(_) => {
             set_error("panic while parsing RSS sources");
-            std::ptr::null()
+            std::ptr::null_mut()
         }
     }
 }
@@ -601,7 +901,7 @@ pub extern "C" fn legado_rss_articles(
     engine: *mut LegadoEngine,
     source_json: *const c_char,
     sort_url: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     run_json(engine, |engine| {
         let source: RssSource = serde_json::from_str(text(source_json, "source_json")?)
             .map_err(|error| anyhow::anyhow!("source JSON: {error}"))?;
@@ -619,7 +919,7 @@ pub extern "C" fn legado_rss_content(
     engine: *mut LegadoEngine,
     source_json: *const c_char,
     article_json: *const c_char,
-) -> *const c_char {
+) -> *mut c_char {
     run_text(engine, |engine| {
         let source: RssSource = serde_json::from_str(text(source_json, "source_json")?)
             .map_err(|error| anyhow::anyhow!("source JSON: {error}"))?;

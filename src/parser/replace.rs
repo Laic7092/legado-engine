@@ -4,7 +4,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::model::replace_rule::ReplaceRule;
-use crate::parser::replace_rule_js::{apply_rules_with_timeout, ReplaceRuleStep};
+use crate::parser::replace_rule_js::{
+    apply_rules_with_timeout, ReplaceRuleStep, DEFAULT_SCRIPT_TIMEOUT,
+};
 use crate::parser::special_content_protector::protect_for_rules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +204,20 @@ fn run_rule(text: &str, rule: &ReplaceRule) -> Result<String, String> {
             apply_rules_with_timeout(text, &[step], rule_timeout(rule))
         }
     }
+}
+
+/// Runs one Java-style replace through the JavaScript processor. Used when the
+/// Rust regex engine rejects a rule pattern, so `##` rules keep working
+/// instead of silently returning the input unchanged.
+pub fn replace_all_with_js(text: &str, pattern: &str, replacement: &str) -> Result<String, String> {
+    let (pattern, flags) = js_pattern(pattern)?;
+    let step = ReplaceRuleStep {
+        pattern,
+        flags,
+        replacement: replacement.to_string(),
+        is_script: false,
+    };
+    apply_rules_with_timeout(text, &[step], DEFAULT_SCRIPT_TIMEOUT)
 }
 
 fn rule_timeout(rule: &ReplaceRule) -> Duration {

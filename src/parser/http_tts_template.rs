@@ -68,9 +68,7 @@ pub fn render_http_tts_request(
         HttpTtsUrlKind::Template { url, config } => {
             render_template_request(tts, &url, config.as_ref(), text, speak_speed)
         }
-        HttpTtsUrlKind::Script(script) => {
-            render_script_request(tts, &script, text, speak_speed)
-        }
+        HttpTtsUrlKind::Script(script) => render_script_request(tts, &script, text, speak_speed),
     })
 }
 
@@ -172,10 +170,8 @@ fn eval_template_expression(
     if expression.is_empty() {
         return Ok(String::new());
     }
-    eval_js(&format!("{expression}"), speak_text, speak_speed)
-        .map_err(|err| {
-            AppError::BadRequest(format!("朗读引擎模板求值失败（{expression}）: {err}"))
-        })
+    eval_js(expression, speak_text, speak_speed)
+        .map_err(|err| AppError::BadRequest(format!("朗读引擎模板求值失败（{expression}）: {err}")))
 }
 
 fn eval_script(script: &str, speak_text: &str, speak_speed: i64) -> Result<String, AppError> {
@@ -185,7 +181,10 @@ fn eval_script(script: &str, speak_text: &str, speak_speed: i64) -> Result<Strin
 
 fn eval_js(script: &str, speak_text: &str, speak_speed: i64) -> anyhow::Result<String> {
     let mut bindings: HashMap<String, Value> = HashMap::new();
-    bindings.insert("speakText".to_string(), Value::String(speak_text.to_string()));
+    bindings.insert(
+        "speakText".to_string(),
+        Value::String(speak_text.to_string()),
+    );
     bindings.insert("speakSpeed".to_string(), json!(speak_speed));
     let script = format!("{LOGIN_INFO_MAP_SHIM}\n{script}");
     eval_js_with_bindings(&script, "", "", &bindings)
@@ -295,12 +294,11 @@ fn split_url_config(raw: &str) -> Result<(&str, Option<HttpTtsConfigTemplate>), 
     let Some(options) = options else {
         return Ok((url, None));
     };
-    let value: Value = serde_json::from_str(options).map_err(|err| {
-        AppError::BadRequest(format!("朗读引擎请求配置不是合法 JSON: {err}"))
-    })?;
-    let object = value.as_object().ok_or_else(|| {
-        AppError::BadRequest("朗读引擎请求配置必须是 JSON 对象".to_string())
-    })?;
+    let value: Value = serde_json::from_str(options)
+        .map_err(|err| AppError::BadRequest(format!("朗读引擎请求配置不是合法 JSON: {err}")))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| AppError::BadRequest("朗读引擎请求配置必须是 JSON 对象".to_string()))?;
 
     let method = object
         .get("method")
@@ -398,7 +396,11 @@ fn upsert_header(headers: &mut Vec<(String, String)>, key: String, value: String
     }
 }
 
-fn apply_default_content_type(headers: &mut Vec<(String, String)>, method: &str, body: Option<&str>) {
+fn apply_default_content_type(
+    headers: &mut Vec<(String, String)>,
+    method: &str,
+    body: Option<&str>,
+) {
     if body.is_none() || !matches!(method, "POST" | "PUT" | "PATCH") {
         return;
     }
@@ -555,8 +557,12 @@ mod tests {
 
     #[test]
     fn expands_java_encode_uri_twice() {
-        let out = expand_template("text={{java.encodeURI(java.encodeURI(speakText))}}", "你好 &x", 5)
-            .unwrap();
+        let out = expand_template(
+            "text={{java.encodeURI(java.encodeURI(speakText))}}",
+            "你好 &x",
+            5,
+        )
+        .unwrap();
         assert_eq!(out, "text=%25E4%25BD%25A0%25E5%25A5%25BD%2B%2526x");
     }
 
@@ -574,17 +580,35 @@ mod tests {
 
     #[test]
     fn expands_bare_speak_text() {
-        assert_eq!(expand_template("q={{speakText}}", "第一句", 5).unwrap(), "q=第一句");
+        assert_eq!(
+            expand_template("q={{speakText}}", "第一句", 5).unwrap(),
+            "q=第一句"
+        );
         assert_eq!(expand_template("{{ speakText }}", "x", 5).unwrap(), "x");
     }
 
     #[test]
     fn expands_speed_arithmetic() {
-        assert_eq!(expand_template("{{(speakSpeed + 5) / 10 + 4}}", "t", 5).unwrap(), "5");
-        assert_eq!(expand_template("{{(speakSpeed + 4) / 10 + 3}}", "t", 6).unwrap(), "4");
-        assert_eq!(expand_template("{{String((speakSpeed + 5) / 10 + 4)}}", "t", 5).unwrap(), "5");
-        assert_eq!(expand_template("{{(speakSpeed) * 20 - 400}}", "t", 5).unwrap(), "-300");
-        assert_eq!(expand_template("{{speakSpeed + 55}}", "t", 5).unwrap(), "60");
+        assert_eq!(
+            expand_template("{{(speakSpeed + 5) / 10 + 4}}", "t", 5).unwrap(),
+            "5"
+        );
+        assert_eq!(
+            expand_template("{{(speakSpeed + 4) / 10 + 3}}", "t", 6).unwrap(),
+            "4"
+        );
+        assert_eq!(
+            expand_template("{{String((speakSpeed + 5) / 10 + 4)}}", "t", 5).unwrap(),
+            "5"
+        );
+        assert_eq!(
+            expand_template("{{(speakSpeed) * 20 - 400}}", "t", 5).unwrap(),
+            "-300"
+        );
+        assert_eq!(
+            expand_template("{{speakSpeed + 55}}", "t", 5).unwrap(),
+            "60"
+        );
     }
 
     #[test]
@@ -620,8 +644,14 @@ mod tests {
 
     #[test]
     fn expands_multiple_and_stray_braces() {
-        assert_eq!(expand_template("{{speakText}}|{{speakSpeed}}", "x", 5).unwrap(), "x|5");
-        assert_eq!(expand_template("a}}b{{speakText}}", "x", 5).unwrap(), "a}}bx");
+        assert_eq!(
+            expand_template("{{speakText}}|{{speakSpeed}}", "x", 5).unwrap(),
+            "x|5"
+        );
+        assert_eq!(
+            expand_template("a}}b{{speakText}}", "x", 5).unwrap(),
+            "a}}bx"
+        );
         assert_eq!(expand_template("a{{}}b", "x", 5).unwrap(), "ab");
     }
 
@@ -636,7 +666,9 @@ mod tests {
 
     #[test]
     fn renders_baidu_post_request() {
-        let tts = tts(r#"http://tsn.baidu.com/text2audio,{"method":"POST","body":"tex={{java.encodeURI(java.encodeURI(speakText))}}&spd={{(speakSpeed + 5) / 10 + 4}}"}"#);
+        let tts = tts(
+            r#"http://tsn.baidu.com/text2audio,{"method":"POST","body":"tex={{java.encodeURI(java.encodeURI(speakText))}}&spd={{(speakSpeed + 5) / 10 + 4}}"}"#,
+        );
         let rendered = render_http_tts_request(&tts, "你好", 5).unwrap();
         assert_eq!(rendered.url, "http://tsn.baidu.com/text2audio");
         assert_eq!(rendered.method, "POST");
@@ -656,7 +688,10 @@ mod tests {
         let mut tts = tts("https://example.test/tts?text={{encodeURIComponent(speakText)}}");
         tts.header = Some(r#"{"User-Agent":"demo-agent","X-App":"reader"}"#.to_string());
         let rendered = render_http_tts_request(&tts, "你好 世界", 5).unwrap();
-        assert_eq!(rendered.url, "https://example.test/tts?text=%E4%BD%A0%E5%A5%BD%20%E4%B8%96%E7%95%8C");
+        assert_eq!(
+            rendered.url,
+            "https://example.test/tts?text=%E4%BD%A0%E5%A5%BD%20%E4%B8%96%E7%95%8C"
+        );
         assert_eq!(rendered.method, "GET");
         assert_eq!(rendered.body, None);
         assert!(rendered
@@ -758,9 +793,8 @@ mod tests {
 
     #[test]
     fn duplicates_in_query_keep_last_value() {
-        let tts = tts(
-            "https://example.test/tts?voiceId=placeholder&text={{speakText}}&voiceId=real",
-        );
+        let tts =
+            tts("https://example.test/tts?voiceId=placeholder&text={{speakText}}&voiceId=real");
         let url = render_http_tts_request(&tts, "t", 5).unwrap().url;
         assert_eq!(url, "https://example.test/tts?voiceId=real&text=t");
     }
@@ -771,7 +805,10 @@ mod tests {
             "https://example.test/tts?voiceId=a&text={{java.encodeURI(java.encodeURI(speakText))}}&voiceId=b",
         );
         let url = render_http_tts_request(&tts, "你好", 5).unwrap().url;
-        assert!(url.starts_with("https://example.test/tts?voiceId=b&text=%25E4%25BD%25A0"), "{url}");
+        assert!(
+            url.starts_with("https://example.test/tts?voiceId=b&text=%25E4%25BD%25A0"),
+            "{url}"
+        );
         assert_eq!(url.matches("voiceId=").count(), 1, "{url}");
     }
 

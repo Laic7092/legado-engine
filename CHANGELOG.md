@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.5.0
+
+返回值契约变了：所有非 NULL 的 `char *` 现在归调用方所有，用完必须
+`legado_free()`（字节用 `legado_free_bytes()`），不再"下一次同线程调用前有效"。
+旧宿主不释放只会少量泄漏，不会崩溃。新增函数均为追加。
+
+### 新增
+
+- `legado_free` / `legado_free_bytes`：释放引擎返回的字符串与字节，接受 `NULL`。
+  多个返回值可同时持有，失败也不会覆盖上一个结果。
+- `legado_cancel_scope_new` / `legado_cancel_scope_cancel` / `legado_cancel_scope_free`：
+  按调用取消。作用域绑定在调用线程上，可从任意线程叫停，只影响这一路调用；
+  `legado_cancel` 仍叫停全部。
+- `legado_cover(engine, source_json, cover_url)`：执行 `coverDecodeJs`，返回真实封面地址；
+  脚本出错保留原地址并进 `warnings`。
+- `legado_image(engine, source_json, url, referer, &len)`：用书源自己的 header / cookie /
+  代理取图，返回原始字节；404、空 body 均为错误，`out_len` 归零。
+- `legado_tts_request(engine, tts_json, text, speed)`：HTTP 朗读引擎（模板或 `@js:`）渲染成
+  `{url, method, headers, body, charset}`，播放交给宿主。`http_tts_template` 模块此前
+  不在编译树里，现在 30 个用例真正参与测试。
+- `legado_last_error_code(engine)`：`cancelled` / `timeout` / `network` / `http_status` /
+  `rule` / `login` / `config` / `unsupported` / `internal`，成功调用后清空。
+- `legado_take_events(engine)`：`java.log`、登录 / 刷新 / 发现页意图、`warnings` 一次取走。
+- `legado_toc_ex` / `legado_content_ex`：额外返回 `truncated`、`warnings`、`nextUrl`（截断处
+  的续读地址）与 `title`（`ruleContent.title`，此前是死字段）。
+- `legado_validate_source(json)`：导入时报告 `supported` / `issues` / `warnings`，例如
+  "这是音频源""要 webView""`payAction` 不生效"。
+- 漫画源（`bookSourceType` 2）：`content_ex.images` 返回页面地址列表，`imageDecode` 逐张生效。
+- `legado_sources` 增加 `exploreScreen`（发现页筛选面板）。
+- JSONPath 补齐 `length()` / `size()` / `count()` / `min` / `max` / `sum` / `avg` /
+  `first` / `last` 与 `[?(@.k =~ /re/i)]`、`!~` 过滤。
+
+### 修复
+
+- 规则脚本里的顶层 `return`（`@js:return ...`）之前直接报错、结果为空；现在按 Legado 的
+  函数体语义执行，多语句 + `return` 也成立。
+- `JSONPath` / `XPath` / `CSS` 规则解析失败时静默返回空：现在写进 `warnings`（错误码
+  `rule`），XPath 2.0 函数会明确提示"本引擎只支持 1.0"。
+- `imageDecode` / `imageStyle` 之前解析后被丢弃，加密图与懒加载图全是坏链；现在会改写
+  `<img src|data-src|data-original>` 并注入样式。
+- `loginCheckJs` 未执行：登录墙返回的登录页曾被当成正文。现在每次请求后执行，脚本出错
+  保留原响应并告警。
+- Java 正则（后向引用、lookbehind、占有量词）被 Rust 正则拒绝时静默不替换：现在回退到
+  QuickJS 并说明。
+- POST / PATCH 失败不再重试（登录、标记已读不会被重复提交）；GET / HEAD / PUT / DELETE 照旧。
+- 4xx 错误现在带上响应正文片段（验证码、限流、登录页提示不再被丢掉）。
+- 未声明字符集的 GBK / GB18030 / Big5 页面会按 UTF-8 读成乱码；现在依次嗅探。
+- `analyze_url` 的错误被拍平成字符串，导致取消 / 超时报成 `internal`；现在保留类型。
+- 音频 / 图片源不再返回空章节：音频源报 `unsupported`，漫画源真正取图。
+- 下载改为流式写 `.part`，完成才改名；大文件不再整个进内存。
+- `legado_last_error` / `legado_last_error_code` 在成功调用后清空。
+
+### 变更
+
+- 多个 handle 的变量、`js_store`、JS 全局、device id、HTTP 客户端互相隔离；同一线程上
+  交替使用多个 handle 不再共用 JS 上下文（缓存 4 个上下文，LRU）。
+- 超大目录 / 正文不再静默截断：`toc_ex` / `content_ex` 给出 `truncated` 与 `nextUrl`。
+
 ## 0.4.1
 
 ### 新增

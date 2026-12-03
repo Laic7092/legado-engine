@@ -13,8 +13,9 @@ use crate::model::book_chapter::BookChapter;
 use crate::model::book_source::BookSource;
 use crate::model::rss::{RssArticle, RssSource};
 use crate::model::search::SearchBook;
-use crate::parser::js::with_source;
+use crate::parser::js::{self, with_source};
 use crate::parser::rule_engine::RuleEngine;
+use crate::warning;
 
 #[derive(Debug, Clone, Default)]
 pub struct Config {
@@ -32,6 +33,15 @@ pub struct Engine {
     user_ns: String,
     direct: bool,
     cancel: Canceller,
+    js: js::JsEngine,
+}
+
+/// Guards that keep a call bound to its engine; dropping it releases both.
+pub struct Attached {
+    _cancel: cancel::Scope,
+    /// A host-bound token (`legado_cancel_scope_new`) for this thread, if any.
+    _bound: Option<cancel::Scope>,
+    _js: js::EngineScope,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -40,6 +50,44 @@ pub struct RssPage {
     pub articles: Vec<RssArticle>,
     pub next_url: String,
 }
+
+/// One `toc` call, with the reason it may look short.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TocOutcome {
+    pub chapters: Vec<BookChapter>,
+    /// The page cap stopped us while the source still offered another page.
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// One `content` call: the text plus what the caller could not know.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentOutcome {
+    pub text: String,
+    /// `ruleContent.title` when the source declares one: the page's own name for
+    /// the chapter, which is usually better than the toc label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Comic sources (`bookSourceType: 2`) deliver pages, not prose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    /// The next page the source pointed at, empty when the chapter ended.
+    pub next_url: String,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Hard caps that keep a broken `nextUrl` rule from looping forever. Hitting
+/// one is reported as `truncated` instead of silently dropping pages.
+/// `(text, title, images, next_url, truncated)`.
+type ContentPages = (String, Option<String>, Vec<String>, String, bool);
+
+const MAX_TOC_PAGES: usize = 40;
+const MAX_CONTENT_PAGES: usize = 10;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,9 +115,8 @@ impl Engine {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("create storage dir {}", dir.display()))?;
             http.set_source_storage_dir(dir.clone());
-            crate::parser::js::set_js_storage_dir(dir.clone());
         }
-        crate::parser::js::set_js_http_client(http.clone());
+        let js = js::JsEngine::new(http.clone(), config.storage_dir.clone(), config.direct);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -84,6 +131,7 @@ impl Engine {
             user_ns,
             direct: config.direct,
             cancel: Canceller::new(),
+            js,
         })
     }
 
@@ -95,8 +143,15 @@ impl Engine {
         self.cancel.cancel();
     }
 
-    fn attach(&self) -> cancel::Scope {
-        cancel::scope(self.cancel.token())
+    /// Binds the call to this engine: its cancellation token and its JS state
+    /// (HttpClient, storage dir, variables). Both guards live until the call
+    /// returns, so concurrent calls on one engine cannot pick up another's.
+    fn attach(&self) -> Attached {
+        Attached {
+            _cancel: cancel::scope(self.cancel.token()),
+            _bound: cancel::bound_scope(),
+            _js: js::scope(self.js.clone()),
+        }
     }
 
     fn fetch(&self, source: &BookSource, spec: RequestSpec) -> Result<FetchResponse> {
@@ -123,16 +178,80 @@ impl Engine {
                 response.url
             ));
         }
+        let response = self.login_check(source, response);
+        if response.status >= 400 {
+            // The body is often the only place the server says *why* (captcha,
+            // rate limit, login wall). It used to be thrown away.
+            let snippet = response.body.trim();
+            if snippet.is_empty() {
+                return Err(anyhow!(
+                    "the source answered {} for {}",
+                    response.status,
+                    response.url
+                ));
+            }
+            return Err(anyhow!(
+                "the source answered {} for {}: {}",
+                response.status,
+                response.url,
+                snippet.chars().take(240).collect::<String>()
+            ));
+        }
         Ok(response)
     }
 
+    /// Legado runs `loginCheckJs` after every fetch: the script sees the
+    /// response as `result` and may replace it (a 401 login page, a JSON
+    /// envelope, a redirect target). Skipping it leaves sources that gate
+    /// content behind a login silently empty.
+    ///
+    /// A script that throws is reported as a warning and the original response
+    /// is kept: a half-written login script must not cost the caller content it
+    /// could have had.
+    fn login_check(&self, source: &BookSource, mut response: FetchResponse) -> FetchResponse {
+        let Some(script) = source
+            .login_check_js
+            .as_deref()
+            .map(str::trim)
+            .filter(|script| !script.is_empty())
+        else {
+            return response;
+        };
+        let checked = match with_source(source, || js::login_check_response(script, &response)) {
+            Ok(checked) => checked,
+            Err(error) => {
+                warning::push(format!(
+                    "loginCheckJs failed, the response was kept: {error:#}"
+                ));
+                return response;
+            }
+        };
+        let Some(checked) = checked else {
+            return response;
+        };
+        if let Some(url) = checked.url.filter(|url| !url.trim().is_empty()) {
+            response.url = url;
+        }
+        if let Some(status) = checked.status.filter(|status| *status >= 200) {
+            response.status = status;
+        }
+        if checked.body != response.body {
+            warning::push("loginCheckJs replaced the response body");
+            response.body = checked.body;
+            response.raw_body.clear();
+        }
+        response
+    }
+
     fn spec(&self, source: &BookSource, url: &str, key: &str, page: i32) -> Result<RequestSpec> {
-        analyze_url(url, key, page, &source.book_source_url, source)
-            .map_err(|error| anyhow!("{error}"))
+        // Keep the typed error: stringifying it here turned a cancellation and
+        // every other classified failure into an opaque "internal error".
+        analyze_url(url, key, page, &source.book_source_url, source).map_err(anyhow::Error::new)
     }
 
     pub fn search(&self, source: &BookSource, key: &str, page: i32) -> Result<Vec<SearchBook>> {
-        let _cancel = self.attach();
+        let _attached = self.attach();
+        ensure_supported(source)?;
         let url = source
             .search_url
             .as_deref()
@@ -153,7 +272,8 @@ impl Engine {
         key: &str,
         page: i32,
     ) -> Result<Vec<SearchBook>> {
-        let _cancel = self.attach();
+        let _attached = self.attach();
+        ensure_supported(source)?;
         let spec = self.spec(source, url, key, page.max(1))?;
         let response = self.fetch(source, spec)?;
         Ok(self
@@ -166,7 +286,8 @@ impl Engine {
     }
 
     pub fn info(&self, source: &BookSource, book_url: &str) -> Result<Book> {
-        let _cancel = self.attach();
+        let _attached = self.attach();
+        ensure_supported(source)?;
         let spec = self.spec(source, book_url, "", 1)?;
         let response = self.fetch(source, spec)?;
         let mut book = self
@@ -185,7 +306,29 @@ impl Engine {
     }
 
     pub fn toc(&self, source: &BookSource, book: &Book) -> Result<Vec<BookChapter>> {
-        let _cancel = self.attach();
+        Ok(self.toc_outcome(source, book)?.chapters)
+    }
+
+    /// Same as [`Engine::toc`], plus how many warnings and whether the page cap
+    /// stopped us: a 40-page toc that really has 60 pages used to look complete.
+    pub fn toc_outcome(&self, source: &BookSource, book: &Book) -> Result<TocOutcome> {
+        let _attached = self.attach();
+        let collected = warning::collect(|| self.toc_pages(source, book));
+        let (chapters, truncated) = collected.value?;
+        // Keep them in the sink too: a host still calling `legado_toc` can
+        // collect them through `legado_take_events`.
+        for message in &collected.warnings {
+            warning::push(message.clone());
+        }
+        Ok(TocOutcome {
+            chapters,
+            truncated,
+            warnings: collected.warnings,
+        })
+    }
+
+    fn toc_pages(&self, source: &BookSource, book: &Book) -> Result<(Vec<BookChapter>, bool)> {
+        ensure_supported(source)?;
         let mut next = book
             .toc_url
             .as_deref()
@@ -199,7 +342,15 @@ impl Engine {
         let mut chapters: Vec<BookChapter> = Vec::new();
         let mut seen_pages: HashSet<String> = HashSet::new();
         let mut seen_urls: HashSet<String> = HashSet::new();
-        while !next.is_empty() && seen_pages.len() < 40 {
+        let mut truncated = false;
+        while !next.is_empty() {
+            if seen_pages.len() >= MAX_TOC_PAGES {
+                truncated = true;
+                warning::push(format!(
+                    "the toc stopped after {MAX_TOC_PAGES} pages while the source still had another one"
+                ));
+                break;
+            }
             if !seen_pages.insert(next.clone()) {
                 break;
             }
@@ -229,7 +380,7 @@ impl Engine {
         if chapters.is_empty() {
             return Err(anyhow!("the toc rule found no chapters"));
         }
-        Ok(chapters)
+        Ok((chapters, truncated))
     }
 
     pub fn content(
@@ -238,39 +389,108 @@ impl Engine {
         book: &Book,
         chapter: &BookChapter,
     ) -> Result<String> {
-        let _cancel = self.attach();
+        let outcome = self.content_outcome(source, book, chapter)?;
+        if outcome.text.trim().is_empty() && !outcome.images.is_empty() {
+            // Old hosts only understand text; hand them the pages they can load.
+            return Ok(outcome.images.join("\n"));
+        }
+        Ok(outcome.text)
+    }
+
+    /// Same as [`Engine::content`], plus `nextUrl` and the warnings the caller
+    /// could not see before: a 10-page content that stopped early, or a rule
+    /// regex that had to run in JavaScript.
+    pub fn content_outcome(
+        &self,
+        source: &BookSource,
+        book: &Book,
+        chapter: &BookChapter,
+    ) -> Result<ContentOutcome> {
+        let _attached = self.attach();
+        let collected = warning::collect(|| self.content_pages(source, book, chapter));
+        let (text, title, images, next_url, truncated) = collected.value?;
+        for message in &collected.warnings {
+            warning::push(message.clone());
+        }
+        Ok(ContentOutcome {
+            text,
+            title,
+            images,
+            next_url,
+            truncated,
+            warnings: collected.warnings,
+        })
+    }
+
+    fn content_pages(
+        &self,
+        source: &BookSource,
+        book: &Book,
+        chapter: &BookChapter,
+    ) -> Result<ContentPages> {
+        ensure_supported(source)?;
+        let comic = source.book_source_type.unwrap_or(0) == 2;
         let mut next = chapter.url.trim().to_string();
         if next.is_empty() {
             return Err(anyhow!("the chapter has no url"));
         }
         let mut parts: Vec<String> = Vec::new();
+        let mut images: Vec<String> = Vec::new();
+        let mut title: Option<String> = None;
         let mut seen: HashSet<String> = HashSet::new();
-        while !next.is_empty() && seen.len() < 10 {
+        let mut truncated = false;
+        let mut pending = String::new();
+        while !next.is_empty() {
+            if seen.len() >= MAX_CONTENT_PAGES {
+                truncated = true;
+                pending = next.clone();
+                warning::push(format!(
+                    "the content stopped after {MAX_CONTENT_PAGES} pages while the source still had another one"
+                ));
+                break;
+            }
             if !seen.insert(next.clone()) {
                 break;
             }
             let spec = self.spec(source, &next, "", 1)?;
             let response = self.fetch(source, spec)?;
-            let text =
-                self.rules
-                    .content(source, &response.body, &response.url, Some(&book.book_url));
-            let text = text.trim();
-            if !text.is_empty() {
-                parts.push(text.to_string());
+            if title.is_none() {
+                title = self
+                    .rules
+                    .content_title(source, &response.body, &response.url)
+                    .filter(|title| !title.trim().is_empty());
+            }
+            if comic {
+                for image in self
+                    .rules
+                    .content_images(source, &response.body, &response.url)
+                {
+                    if !images.iter().any(|existing| existing == &image) {
+                        images.push(image);
+                    }
+                }
+            } else {
+                let text =
+                    self.rules
+                        .content(source, &response.body, &response.url, Some(&book.book_url));
+                let text = text.trim();
+                if !text.is_empty() {
+                    parts.push(text.to_string());
+                }
             }
             next = self
                 .rules
                 .next_content_url(source, &response.body, &response.url)
                 .unwrap_or_default();
         }
-        if parts.is_empty() {
-            return Err(anyhow!("the content rule found no text"));
+        if parts.is_empty() && images.is_empty() {
+            return Err(anyhow!("the content rule found neither text nor images"));
         }
-        Ok(parts.join("\n"))
+        Ok((parts.join("\n"), title, images, pending, truncated))
     }
 
     pub fn rss_articles(&self, source: &RssSource, sort_url: &str) -> Result<RssPage> {
-        let _cancel = self.attach();
+        let _attached = self.attach();
         let page_url = {
             let sort_url = sort_url.trim();
             if sort_url.is_empty() {
@@ -326,7 +546,7 @@ impl Engine {
     }
 
     pub fn rss_content(&self, source: &RssSource, article: &RssArticle) -> Result<String> {
-        let _cancel = self.attach();
+        let _attached = self.attach();
         let rule = source.rule_content.as_deref().unwrap_or_default().trim();
         if rule.is_empty() {
             return Err(anyhow!("this RSS source has no ruleContent"));
@@ -343,7 +563,13 @@ impl Engine {
         let next_rule = source.rule_next_page.as_deref().unwrap_or_default().trim();
         let mut parts: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        while !next.is_empty() && seen.len() < 10 {
+        while !next.is_empty() {
+            if seen.len() >= MAX_CONTENT_PAGES {
+                crate::warning::push(format!(
+                    "the article stopped after {MAX_CONTENT_PAGES} pages while the source still had another one"
+                ));
+                break;
+            }
             if !seen.insert(next.clone()) {
                 break;
             }
@@ -382,7 +608,7 @@ impl Engine {
         input: &str,
         base_url: &str,
     ) -> Result<String> {
-        let _cancel = self.attach();
+        let _attached = self.attach();
         crate::parser::js::with_source(source, || {
             crate::parser::js::eval_js_with_bindings(
                 script,
@@ -400,7 +626,7 @@ impl Engine {
         body: &str,
         base_url: &str,
     ) -> Result<String> {
-        let _cancel = self.attach();
+        let _attached = self.attach();
         crate::parser::js::with_source(source, || {
             Ok(
                 crate::parser::rule_engine::RuleEngine::eval_rule_on(rule, body, base_url, false)
@@ -412,7 +638,7 @@ impl Engine {
     }
 
     pub fn fetch_any(&self, url: &str) -> Result<(Vec<u8>, String, Option<String>)> {
-        let _cancel = self.attach();
+        let _attached = self.attach();
         let source = BookSource {
             book_source_url: "import".to_string(),
             ..Default::default()
@@ -460,7 +686,7 @@ impl Engine {
     }
 
     pub fn fetch_bytes(&self, source: &BookSource, url: &str) -> Result<(Vec<u8>, String)> {
-        let _cancel = self.attach();
+        let _attached = self.attach();
         let spec = self.spec(source, url, "", 1)?;
         let response = self.fetch(source, spec)?;
         let body = if response.raw_body.is_empty() {
@@ -472,36 +698,12 @@ impl Engine {
     }
 
     pub fn download(&self, source: &BookSource, url: &str, dest: &Path) -> Result<Download> {
-        let _cancel = self.attach();
+        let _attached = self.attach();
         let mut spec = self.spec(source, url, "", 1)?;
         spec.timeout = Some(std::time::Duration::from_secs(
             crate::crawler::http_client::DOWNLOAD_TIMEOUT_SECS,
         ));
         let context = self.context(source, spec.proxy.as_deref())?;
-        let response = self
-            .rt
-            .block_on(context.session.request_raw(
-                &context.client,
-                spec,
-                source.concurrent_rate.as_deref(),
-            ))
-            .context("download the source file")?;
-        if response.status >= 400 {
-            return Err(anyhow!(
-                "the source answered {} for {}",
-                response.status,
-                response.url
-            ));
-        }
-        let bytes = response.raw_body;
-        if bytes.is_empty() {
-            return Err(anyhow!(
-                "the source sent an empty file for {}",
-                response.url
-            ));
-        }
-        cancel::check()?;
-        let charset = detect_charset(&bytes, response.content_type.as_deref());
         if let Some(parent) = dest
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -509,13 +711,22 @@ impl Engine {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
         }
-        write_atomically(dest, &bytes)?;
+        let downloaded = self
+            .rt
+            .block_on(crate::crawler::fetcher::download(
+                &context.client,
+                spec,
+                dest,
+            ))
+            .map_err(|error| anyhow!("download the source file: {error:#}"))?;
+        cancel::check()?;
+        let charset = detect_charset(&downloaded.head, downloaded.content_type.as_deref());
         Ok(Download {
             path: dest.to_string_lossy().into_owned(),
-            size: bytes.len() as u64,
-            content_type: response.content_type,
+            size: downloaded.size,
+            content_type: downloaded.content_type,
             charset,
-            url: response.url,
+            url: downloaded.url,
         })
     }
 
@@ -543,6 +754,143 @@ impl Engine {
             self.http
                 .source_context(&self.user_ns, &source.book_source_url, proxy)
         }
+    }
+}
+
+/// One image, fetched with the source's own headers, cookies and proxy.
+#[derive(Debug, Clone)]
+pub struct Image {
+    pub url: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl Engine {
+    /// Downloads an image the way the source expects: same headers, same cookie
+    /// jar, same proxy, and a `Referer` the host can pass from the page it came
+    /// from. Hosts cannot reproduce that on their own, so hotlink-protected
+    /// covers and content images were simply broken.
+    pub fn image(&self, source: &BookSource, url: &str, referer: Option<&str>) -> Result<Image> {
+        let _attached = self.attach();
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(anyhow!("the image url is empty"));
+        }
+        let mut spec = self.spec(source, url, "", 1)?;
+        if spec.web_view {
+            return Err(anyhow!(
+                "this image needs the platform's browser (webView): {url}"
+            ));
+        }
+        spec.method = crate::crawler::fetcher::HttpMethod::GET;
+        spec.body = None;
+        spec.charset = None;
+        if let Some(referer) = referer.map(str::trim).filter(|value| !value.is_empty()) {
+            let has_referer = spec
+                .headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("referer"));
+            if !has_referer {
+                spec.headers
+                    .push(("Referer".to_string(), referer.to_string()));
+            }
+        }
+        cancel::check()?;
+        let context = self.context(source, spec.proxy.as_deref())?;
+        let response = self
+            .rt
+            .block_on(context.session.request_raw(
+                &context.client,
+                spec,
+                source.concurrent_rate.as_deref(),
+            ))
+            .map_err(|error| anyhow!("fetch the image: {error:#}"))?;
+        if response.status >= 400 {
+            return Err(anyhow!(
+                "the source answered {} for {}",
+                response.status,
+                response.url
+            ));
+        }
+        let bytes = if response.raw_body.is_empty() {
+            response.body.into_bytes()
+        } else {
+            response.raw_body
+        };
+        if bytes.is_empty() {
+            return Err(anyhow!("the image is empty: {}", response.url));
+        }
+        Ok(Image {
+            url: response.url,
+            content_type: response.content_type.unwrap_or_default(),
+            bytes,
+        })
+    }
+
+    /// `coverDecodeJs`: the script sees the cover URL as its input and returns
+    /// the real one (decrypted, signed, or rewritten to a CDN). A broken script
+    /// keeps the original URL instead of costing the host its cover.
+    pub fn cover(&self, source: &BookSource, cover_url: &str) -> Result<String> {
+        let _attached = self.attach();
+        let cover_url = cover_url.trim();
+        if cover_url.is_empty() {
+            return Err(anyhow!("the cover url is empty"));
+        }
+        let Some(script) = source
+            .cover_decode_js
+            .as_deref()
+            .map(str::trim)
+            .filter(|script| !script.is_empty())
+        else {
+            return Ok(cover_url.to_string());
+        };
+        match self.eval(source, script, cover_url, &source.book_source_url) {
+            Ok(decoded) if !decoded.trim().is_empty() => Ok(decoded.trim().to_string()),
+            Ok(_) => Ok(cover_url.to_string()),
+            Err(error) => {
+                warning::push(format!(
+                    "coverDecodeJs failed, keeping the raw url: {error:#}"
+                ));
+                Ok(cover_url.to_string())
+            }
+        }
+    }
+}
+
+/// One HTTP request an HTTP TTS engine needs in order to speak a piece of text.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsRequest {
+    pub url: String,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
+}
+
+impl Engine {
+    /// Turns an `HttpTts` engine (`url` template or `@js:`) plus a chunk of text
+    /// into the HTTP request that produces the audio. Playing it stays with the
+    /// host, so the engine needs no audio stack.
+    pub fn tts_request(
+        &self,
+        tts: &crate::model::http_tts::HttpTts,
+        text: &str,
+        speed: i64,
+    ) -> Result<TtsRequest> {
+        let _attached = self.attach();
+        let rendered = crate::parser::http_tts_template::render_http_tts_request(tts, text, speed)
+            .map_err(anyhow::Error::new)?;
+        Ok(TtsRequest {
+            url: rendered.url,
+            method: rendered.method,
+            headers: rendered.headers.into_iter().collect(),
+            body: rendered.body,
+            charset: rendered.charset,
+        })
     }
 }
 
@@ -659,16 +1007,10 @@ fn declared_charset(content_type: &str) -> Option<&str> {
     })
 }
 
-fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let mut temp = dest.as_os_str().to_os_string();
-    temp.push(".part");
-    let temp = PathBuf::from(temp);
-    if let Err(error) = std::fs::write(&temp, bytes) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error).with_context(|| format!("write {}", temp.display()));
+/// Refuses audio/image sources instead of returning their (empty) text rules.
+fn ensure_supported(source: &BookSource) -> Result<()> {
+    match crate::model::book_source::source_support(source) {
+        Ok(()) => Ok(()),
+        Err(message) => Err(anyhow!(message)),
     }
-    std::fs::rename(&temp, dest).with_context(|| {
-        let _ = std::fs::remove_file(&temp);
-        format!("move {} to {}", temp.display(), dest.display())
-    })
 }

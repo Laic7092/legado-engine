@@ -5,10 +5,28 @@ pub fn strip_whitespace(s: &str) -> String {
 }
 
 pub fn apply_regex_replace(input: &str, pattern: &str, replace: &str) -> String {
-    if let Ok(re) = Regex::new(pattern) {
-        re.replace_all(input, replace).to_string()
-    } else {
-        input.to_string()
+    match Regex::new(pattern) {
+        Ok(re) => re.replace_all(input, replace).to_string(),
+        // Java patterns the Rust engine rejects (lookbehind, possessive
+        // quantifiers, back references) used to make the rule silently do
+        // nothing. Run them through the JavaScript processor instead — the
+        // same one `legado_replace` uses — and say so in `warnings`.
+        Err(rust_error) => {
+            match crate::parser::replace::replace_all_with_js(input, pattern, replace) {
+                Ok(replaced) => {
+                    crate::warning::push(format!(
+                        "the rule regex `{pattern}` is not supported by the Rust engine ({rust_error}); it ran in JavaScript instead"
+                    ));
+                    replaced
+                }
+                Err(js_error) => {
+                    crate::warning::push(format!(
+                        "the rule regex `{pattern}` could not run ({rust_error}; {js_error}); the text was left unchanged"
+                    ));
+                    input.to_string()
+                }
+            }
+        }
     }
 }
 

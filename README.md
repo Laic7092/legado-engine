@@ -52,17 +52,20 @@ make test-c   # 用 C 程序调用一遍 C ABI
 
 | 类别 | 函数 |
 | --- | --- |
-| 生命周期 | `legado_open`、`legado_close`、`legado_cancel`、`legado_version` |
-| 书源 | `legado_search`、`legado_explore`、`legado_explore_page`、`legado_info`、`legado_toc`、`legado_content` |
+| 生命周期 | `legado_open`、`legado_close`、`legado_cancel`、`legado_cancel_scope_new`、`legado_version`、`legado_free` |
+| 书源 | `legado_search`、`legado_explore`、`legado_explore_page`、`legado_info`、`legado_toc`、`legado_content`、`legado_toc_ex`、`legado_content_ex` |
+| 图片 | `legado_cover`、`legado_image`、`legado_free_bytes` |
 | 订阅源 | `legado_rss_sources`、`legado_rss_articles`、`legado_rss_content` |
 | 导入 / 净化 | `legado_import`、`legado_replace` |
 | 下载 / 会话 | `legado_download`、`legado_cookie_header`、`legado_set_cookie` |
-| 调试 / 元数据 | `legado_eval`、`legado_eval_rule`、`legado_sources`、`legado_last_error` |
+| 调试 / 元数据 | `legado_eval`、`legado_eval_rule`、`legado_sources`、`legado_validate_source`、`legado_take_events`、`legado_last_error`、`legado_last_error_code` |
 
 约定：
 
-- 返回的 `const char *` 是 UTF-8，归引擎所有，在下一次同线程调用前有效。
-- 失败返回 `NULL`，原因见 `legado_last_error(engine)`（`legado_open` 失败时传 `NULL`）。
+- 返回的 `char *` 是 UTF-8，**归调用方所有**：用完 `legado_free()` 释放，`legado_image`
+  的字节用 `legado_free_bytes(ptr, len)`。
+- 失败返回 `NULL`，原因见 `legado_last_error(engine)`（`legado_open` 失败时传 `NULL`）；
+  分类见 `legado_last_error_code()`（`cancelled` / `network` / `rule` …）。
 - 被取消的调用返回 `NULL`，`legado_last_error` 恰为 `LEGADO_CANCELLED`。
 
 ## 配置
@@ -87,17 +90,21 @@ make test-c   # 用 C 程序调用一遍 C ABI
 ## 线程与取消
 
 同一 handle 可多线程并发调用，调用方无需加锁（JS 上下文、当前书源、
-请求上下文为 thread-local；cookie / HTTP / JS 存储加锁）。返回值与错误按
-调用线程各存一份。搜索、目录、正文会发 HTTP 并执行 JS，勿放 UI 线程。
+请求上下文为 thread-local；cookie / HTTP / JS 存储按 handle 隔离并加锁）。
+返回的 `char *` 归调用方所有，用 `legado_free` 释放；错误按调用线程各存一份。
+搜索、目录、正文会发 HTTP 并执行 JS，勿放 UI 线程。
 
 `legado_cancel(engine)`（Rust：`engine.cancel()` / `engine.canceller()`）叫停
-该 handle 上正在跑的调用：
+该 handle 上正在跑的调用；`legado_cancel_scope_new` + `legado_cancel_scope_cancel`
+只叫停绑定到该作用域的那一路调用。
 
 - 只影响进行中的调用，之后的调用照常，无需重置。
 - 检查点：HTTP 发送、读 body、重试退避、`concurrentRate` 排队、书源脚本、
   下载落盘前。取消不写文件。
-- 一个 handle 上并发多个调用时全部叫停。多个 handle 的 JS 状态目前不隔离，
-  单进程建议一个 handle（见下）。
+- `legado_cancel` 叫停该 handle 上所有进行中的调用；作用域取消只影响自己的调用。
+  两者都不污染下一次调用。
+- 多个 handle 各自独立的变量、`js_store`、JS 全局、device id 与 HTTP 客户端；
+  建议一个 App 一个 handle。
 
 ## 已知边界
 
@@ -107,10 +114,19 @@ make test-c   # 用 C 程序调用一遍 C ABI
 - `java.startBrowser*` / `webView` 未实现。登录态用 `legado_set_cookie` 注入，
   或在 `jsLib` 里用 `java.post` 登录；二者共用同一 cookie jar。
 - 下载型书源（`bookSourceType` 3）无章节：`legado_info` 的 `downloadUrls` 每行
-  `名称::URL`，交由 `legado_download`；`charset` 按响应头、BOM、UTF-8、GB18030
-  依次嗅探。文本型源（类型 0）可同时带 `downloadUrls`。
-- `exploreUrl` 分类 JSON 由宿主解析。翻页用 `legado_explore_page`（填 `{{key}}`
-  / `{{page}}`）；`legado_explore` 等价于 `key=""`、`page=1`。`sortUrl` 同理。
+  `名称::URL`，交由 `legado_download`；`charset` 按响应头、BOM、`<meta>`、UTF-8、
+  GB18030、Big5 依次嗅探。文本型源（类型 0）可同时带 `downloadUrls`。
+- 漫画源（`bookSourceType` 2）按图片处理：`legado_content_ex` 的 `images` 是页面地址
+  列表（`legado_content` 返回换行拼接的地址），取图用 `legado_image`（带书源
+  header / cookie / 代理，可传 `Referer`）。音频源（类型 1）仍不支持，调用会得到
+  `unsupported` 错误码。
+- 封面：`legado_cover` 跑 `coverDecodeJs` 得到真实地址；`ruleContent.imageDecode` /
+  `imageStyle` 在正文里生效。
+- 朗读：`legado_tts_request(engine, tts_json, text, speed)` 把 HTTP 朗读引擎渲染成
+  `{url, method, headers, body, charset}`，播放留给宿主。
+- `exploreUrl` 分类 JSON 由宿主解析；`exploreScreen`（发现页筛选面板）由
+  `legado_sources` 原样返回。翻页用 `legado_explore_page`（填 `{{key}}` / `{{page}}`）；
+  `legado_explore` 等价于 `key=""`、`page=1`。`sortUrl` 同理。
 - 净化为独立步骤：`legado_content` / `legado_rss_content` 返回原文，宿主用
   `legado_replace` 施加规则；缓存存原文。
 - `legado_replace` 的 `pattern` 按 Java 正则处理：Rust 正则走快路径，后向引用 /
@@ -121,8 +137,9 @@ make test-c   # 用 C 程序调用一遍 C ABI
 - 净化脚本沙盒只有 `result`，无 `java.*` / `source.*`。
 - 书源脚本硬上限 120 秒（兜死循环）。
 - 仅在 Linux 上本地验证，其他目标由 CI 构建。
-- JS 侧状态（`js_store`、JS 用的 `HttpClient`）目前是进程级：多个 handle 的 JS
-  隔离不完整，第一个打开的 handle 会赢。完整清单与路线图见
+- 已知的语法子集差异：JSONPath 的 `length()` / `min/max/sum/avg` / `=~ 正则` 已补齐，
+  其余 Jayway 函数仍未实现；XPath 为 1.0（无 `matches()` 等 2.0 函数）。解析不了的
+  规则会进 `warnings`（错误码 `rule`），不再静默返回空。完整清单见
   [`docs/roadmap.md`](docs/roadmap.md)。
 - 浏览器 / WebView 宿主：引擎走自己的 reqwest，不继承浏览器的代理 / PAC / cookie /
   UA；代理只能在 `legado_open` 配置（HTTP / HTTPS），移动端不检测系统代理，

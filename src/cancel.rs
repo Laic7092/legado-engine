@@ -58,6 +58,9 @@ pub fn is_cancelled(error: &anyhow::Error) -> bool {
 
 thread_local! {
     static CURRENT: RefCell<Vec<Arc<CancelToken>>> = const { RefCell::new(Vec::new()) };
+    /// Tokens a host bound to this thread (`legado_cancel_scope_new`). Calls pick
+    /// them up so one call can be cancelled without touching its neighbours.
+    static BOUND: RefCell<Vec<Arc<CancelToken>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub struct Scope(());
@@ -73,6 +76,33 @@ impl Drop for Scope {
 pub fn scope(token: Arc<CancelToken>) -> Scope {
     CURRENT.with(|stack| stack.borrow_mut().push(token));
     Scope(())
+}
+
+/// Binds `token` to this thread until the guard drops. Every call started on the
+/// thread then also watches the token, so cancelling it stops just those calls.
+pub fn bind(token: Arc<CancelToken>) -> Bound {
+    BOUND.with(|stack| stack.borrow_mut().push(token));
+    Bound(())
+}
+
+pub struct Bound(());
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        BOUND.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// The token bound to this thread, if any.
+pub fn bound() -> Option<Arc<CancelToken>> {
+    BOUND.with(|stack| stack.borrow().last().cloned())
+}
+
+/// Pushes the thread's bound token, if there is one, for the duration of a call.
+pub fn bound_scope() -> Option<Scope> {
+    bound().map(scope)
 }
 
 pub fn current() -> Option<Arc<CancelToken>> {
@@ -232,6 +262,51 @@ mod tests {
         canceller.cancel();
         assert!(next.is_cancelled());
         assert!(!canceller.token().is_cancelled());
+    }
+
+    #[test]
+    fn a_bound_token_cancels_only_its_own_thread() {
+        let mine = CancelToken::new();
+        let _bound = bind(mine.clone());
+        assert!(bound().is_some());
+        let other = std::thread::spawn(|| {
+            let _scope = bound_scope();
+            _scope.is_some()
+        });
+        assert!(
+            !other.join().unwrap(),
+            "this thread's binding must not follow it into another thread"
+        );
+
+        mine.cancel();
+        assert!(!requested(), "a binding alone must not cancel ambient work");
+        let call = bound_scope().expect("this thread still has its binding");
+        assert!(requested(), "a call on this thread sees the bound cancel");
+        drop(call);
+    }
+
+    #[test]
+    fn a_bound_token_stops_the_call_it_is_bound_to() {
+        let engine = CancelToken::new();
+        let bound_token = CancelToken::new();
+        let _bound = bind(bound_token.clone());
+        let _engine_scope = scope(engine.clone());
+        let _bound_scope = bound_scope();
+        bound_token.cancel();
+        assert!(requested(), "the bound token must stop the call");
+        assert!(!engine.is_cancelled(), "the engine itself stays usable");
+    }
+
+    #[test]
+    fn an_engine_cancel_reaches_a_call_with_a_bound_token() {
+        let engine = CancelToken::new();
+        let bound_token = CancelToken::new();
+        let _bound = bind(bound_token.clone());
+        let _engine_scope = scope(engine.clone());
+        let _bound_scope = bound_scope();
+        engine.cancel();
+        assert!(requested(), "legado_cancel must not miss bound calls");
+        assert!(!bound_token.is_cancelled());
     }
 
     #[test]

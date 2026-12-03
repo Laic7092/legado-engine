@@ -50,7 +50,76 @@ pub struct BookSource {
     pub single_url: Option<bool>,
 }
 
+/// Book sources the engine cannot read yet. Saying so up front beats returning
+/// an empty chapter list and letting the host guess.
+pub fn source_support(source: &BookSource) -> std::result::Result<(), String> {
+    match source.book_source_type.unwrap_or(0) {
+        1 => Err(
+            "this is an audio book source (bookSourceType 1); audio sources are not supported yet"
+                .to_string(),
+        ),
+        // 0 text, 2 comic (images), 3 file (downloadUrls) are supported.
+        _ => Ok(()),
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceCheck {
+    pub supported: bool,
+    /// Reasons this source will not work at all.
+    pub issues: Vec<String>,
+    /// Rules that are accepted but ignored, so a host can warn before reading.
+    pub warnings: Vec<String>,
+}
+
 impl BookSource {
+    /// What the engine can and cannot do with this source. Hosts use it to warn
+    /// when a source is imported, instead of failing chapter by chapter.
+    pub fn check_support(&self) -> SourceCheck {
+        let mut issues = Vec::new();
+        let mut warnings = Vec::new();
+        if let Err(issue) = source_support(self) {
+            issues.push(issue);
+        }
+        for (label, url) in [
+            ("searchUrl", self.search_url.as_deref()),
+            ("exploreUrl", self.explore_url.as_deref()),
+        ] {
+            if url.is_some_and(|url| url.contains("webView")) {
+                issues.push(format!(
+                    "{label} asks for the platform's browser (webView), which the engine cannot drive"
+                ));
+            }
+        }
+        let content = self.rule_content.clone().unwrap_or_default();
+        for (label, rule) in [
+            ("ruleContent.payAction", content.pay_action.as_deref()),
+            ("loginUrl", self.login_url.as_deref()),
+        ] {
+            if rule.is_some_and(|rule| !rule.trim().is_empty()) {
+                warnings.push(format!("{label} is accepted but not applied by the engine"));
+            }
+        }
+        if self.rule_review.as_ref().is_some_and(|rule| {
+            !rule
+                .review_url
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        }) {
+            warnings.push(
+                "ruleReview (段评/书评) is accepted but the engine has no review API".to_string(),
+            );
+        }
+        SourceCheck {
+            supported: issues.is_empty(),
+            issues,
+            warnings,
+        }
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled != Some(false)
     }

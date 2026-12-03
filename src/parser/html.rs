@@ -648,7 +648,14 @@ fn parse_css_selector(selector: &str) -> Option<Selector> {
         regex::Regex::new(r#"(\[[^\]\s=~|^$*]+[~|^$*]?=)([^"'\]\s]+)(\])"#).unwrap()
     });
     let normalized = re.replace_all(selector, "${1}\"${2}\"${3}");
-    Selector::parse(&normalized).ok()
+    let parsed = Selector::parse(&normalized).ok();
+    if parsed.is_none() {
+        let shown: String = selector.trim().chars().take(120).collect();
+        crate::warning::push(format!(
+            "CSS selector {shown:?} is not one this engine understands"
+        ));
+    }
+    parsed
 }
 
 fn child_elements<'a>(el: ElementRef<'a>) -> Vec<ElementRef<'a>> {
@@ -1442,7 +1449,13 @@ pub fn select_xpath(html: &str, xpath: &str) -> Vec<String> {
     let xml = html_to_xml(html);
     let package = match sxd_document::parser::parse(&xml) {
         Ok(p) => p,
-        Err(_) => return vec![],
+        Err(error) => {
+            warn_xpath(
+                xpath,
+                &format!("cannot be evaluated because the page is not valid XML: {error}"),
+            );
+            return vec![];
+        }
     };
 
     let document = package.as_document();
@@ -1466,15 +1479,64 @@ pub fn select_xpath(html: &str, xpath: &str) -> Vec<String> {
                 sxd_xpath::Value::Number(n) => vec![n.to_string()],
                 sxd_xpath::Value::Boolean(b) => vec![b.to_string()],
             },
-            Err(_) => vec![],
+            Err(error) => {
+                let why = error.to_string();
+                if why.contains("unknown function") {
+                    warn_xpath(
+                        xpath,
+                        &format!(
+                            "uses a function this engine does not support (XPath 1.0 only): {why}"
+                        ),
+                    );
+                } else {
+                    warn_xpath(xpath, &format!("failed while evaluating: {why}"));
+                }
+                vec![]
+            }
         },
-        _ => vec![],
+        Ok(None) => vec![],
+        Err(error) => {
+            warn_xpath(
+                xpath,
+                &format!("is not an XPath this engine understands: {error}"),
+            );
+            vec![]
+        }
     }
+}
+
+/// An XPath this engine cannot run used to look exactly like "the page has no
+/// such node", which sends hosts hunting for a bug in the source.
+fn warn_xpath(xpath: &str, why: &str) {
+    let shown: String = xpath.trim().chars().take(160).collect();
+    crate::warning::push(format!("XPath {shown:?} {why}"));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unsupported_xpath_warns_instead_of_matching_nothing() {
+        crate::warning::take();
+        let html = r#"<div class="a">x</div>"#;
+        assert!(select_xpath(html, "//div[matches(@class,'a')]").is_empty());
+        let warnings = crate::warning::take();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("does not support")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_valid_xpath_with_no_match_stays_quiet() {
+        crate::warning::take();
+        let html = r#"<div class="a">x</div>"#;
+        assert!(select_xpath(html, "//table/tr/td").is_empty());
+        assert!(crate::warning::take().is_empty());
+    }
 
     #[test]
     fn test_select_all_text_multi_level_chain() {
