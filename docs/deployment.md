@@ -44,4 +44,4 @@ DELETE /v1/calls/{id}
 - 存储 `0700`；日志脱敏。
 - 自托管单租户；公开多租户需独立沙箱。
 
-问题清单见 [`roadmap.md`](roadmap.md)。
+已知局限见 [`../README.md`](../README.md) 的「已知边界」。

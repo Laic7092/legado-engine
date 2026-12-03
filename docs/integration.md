@@ -115,7 +115,7 @@ if (!json) {
 - WASM 目标当前不可用（tokio 多线程、socket、QuickJS、静态库加载都不适配）。
 
 浏览器宿主用单文件 HTTP 服务（见 [`deployment.md`](deployment.md)），不要把引擎
-塞进浏览器。运行时切换代理仍待补，见 [`roadmap.md`](roadmap.md)。
+塞进浏览器。运行时切换代理仍未支持（只能在 `legado_open` 指定）。
 
 ## 漫画源与图片
 

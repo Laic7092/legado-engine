@@ -139,8 +139,7 @@ make test-c   # 用 C 程序调用一遍 C ABI
 - 仅在 Linux 上本地验证，其他目标由 CI 构建。
 - 已知的语法子集差异：JSONPath 的 `length()` / `min/max/sum/avg` / `=~ 正则` 已补齐，
   其余 Jayway 函数仍未实现；XPath 为 1.0（无 `matches()` 等 2.0 函数）。解析不了的
-  规则会进 `warnings`（错误码 `rule`），不再静默返回空。完整清单见
-  [`docs/roadmap.md`](docs/roadmap.md)。
+  规则会进 `warnings`（错误码 `rule`），不再静默返回空。
 - 浏览器 / WebView 宿主：引擎走自己的 reqwest，不继承浏览器的代理 / PAC / cookie /
   UA；代理只能在 `legado_open` 配置（HTTP / HTTPS），移动端不检测系统代理，
   运行中不可切换。部署见 [`docs/deployment.md`](docs/deployment.md)。
@@ -157,5 +156,4 @@ make test-c   # 用 C 程序调用一遍 C ABI
 | `src/pipeline.rs` | 搜索、详情、目录、正文、下载、订阅源、导入 |
 | `src/abi.rs` | C ABI |
 | `src/service/` | 浏览器登录接口（未实现） |
-| `docs/roadmap.md` | 已知局限、未接线能力与路线图 |
 | `docs/deployment.md` | 部署、HTTP 契约、安全 |
