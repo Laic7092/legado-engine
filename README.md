@@ -32,7 +32,7 @@ Tailscale；无 Docker、无桌面 App。见 [`docs/deployment.md`](docs/deploym
 - 取消：任意线程可叫停进行中的调用
 - 导入：分享链接、URL、base64、gzip、裸 JSON，可混合书源 / 订阅源 / 净化规则
 - 净化：替换净化（`order` / `scope`），`@js:` 规则在沙盒执行
-- 订阅源：文章列表、`ruleNextPage` 分页、单篇正文
+- 订阅源：文章列表、`ruleNextPage` 分页、单篇正文，规则未命中时整页兜底
 - 下载：以书源的 header / cookie / 代理原样落盘
 
 ## 构建与测试

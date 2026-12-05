@@ -10,7 +10,7 @@ use crate::parser::{
 };
 use crate::util::text::{apply_regex_replace, normalize_source_url};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use sxd_xpath::{Context as XPathContext, Factory as XPathFactory, Value as XPathValue};
 
@@ -308,6 +308,7 @@ impl RuleEngine {
                     results.push(detail_book);
                 }
             }
+            let mut results = dedup_search_books(results);
             if reverse {
                 results.reverse();
             }
@@ -333,6 +334,20 @@ impl RuleEngine {
                 .unwrap_or_else(|| source.rule_search.clone().unwrap_or_default());
             let (list_rule, reverse) = normalize_list_rule(rule.book_list.as_deref().unwrap_or(""));
             let mut results = self.parse_search_list(source, body, base_url, &rule, list_rule);
+            // Explore has the same fallback as search: a page whose list rule
+            // matches nothing may itself be a book detail page.
+            if results.is_empty()
+                && source
+                    .book_url_pattern
+                    .as_deref()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+            {
+                if let Some(detail_book) = self.search_detail_fallback(source, body, base_url) {
+                    results.push(detail_book);
+                }
+            }
+            let mut results = dedup_search_books(results);
             if reverse {
                 results.reverse();
             }
@@ -3676,6 +3691,15 @@ fn normalize_list_rule(rule: &str) -> (&str, bool) {
         return (rest.trim(), false);
     }
     (rule, false)
+}
+
+/// Legado dedups the parsed list with a `LinkedHashSet` before reversing it.
+fn dedup_search_books(books: Vec<SearchBook>) -> Vec<SearchBook> {
+    let mut seen = HashSet::new();
+    books
+        .into_iter()
+        .filter(|book| seen.insert(book.clone()))
+        .collect()
 }
 
 fn strip_mode_prefix(rule: &str) -> &str {

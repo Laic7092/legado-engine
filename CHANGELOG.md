@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.1
+
+### 修复
+
+- `singleUrl: true` 的订阅源被误当成“整页就是一篇文章”，`ruleArticles` 根本没跑。
+  市面上大量订阅源都设了 `singleUrl`，于是文章列表只剩一条整页垃圾。现在 `singleUrl`
+  只表示“没有分类列表”，文章列表仍按 `ruleArticles` 解析。
+- 订阅源规则未命中时不再报错：`ruleArticles` 命中 0 条 → 返回一篇
+  `fallback: true` 的整页文章（`title` 取页面标题，`content` 是可见正文，`link` 是
+  页面 URL，`nextUrl` 为空）；`ruleContent` 缺失或求值为空 → 返回整页可见正文。
+  `RssArticle` 新增可选 `fallback` 字段（`false` 不序列化，旧宿主可忽略）。
+- 发现页列表规则命中 0 条时直接返回空；现在与搜索一致，按详情页解析成单本
+  （上游规范 13.4）。
+- 搜索 / 发现列表未去重：同一页里重复的书会原样出现。现在按 `LinkedHashSet`
+  语义去重保序（上游规范 13.4）。
+
+### 测试
+
+- 用真实书源补齐发现分页的 URL 编译用例：`{{page-1}}`、`(page-1)*20`、
+  `page{{page}}`、`<,{{page}}>`，以及 POST body 里的 `page={{page-1}}`。
+
 ## 0.5.0
 
 返回值契约变了：所有非 NULL 的 `char *` 现在归调用方所有，用完必须

@@ -507,25 +507,47 @@ impl Engine {
         let response = self.fetch(&book_source, spec)?;
         let base = response.url.clone();
         let list_rule = source.rule_articles.as_deref().unwrap_or_default().trim();
-        let single = source.single_url == Some(true) || list_rule.is_empty();
+        // `singleUrl` means "this source has no category list", not "the page is
+        // one article"; the article list is always parsed with `ruleArticles`.
+        let single = list_rule.is_empty();
 
         let (articles, next_url) = with_source(&book_source, || {
+            let mut fell_back = false;
             let articles: Vec<RssArticle> = if single {
-                vec![rss_article(source, &response.body, &base, sort_url, 0)]
+                let article = rss_article(source, &response.body, &base, sort_url, 0);
+                if article.title.trim().is_empty() {
+                    fell_back = true;
+                    vec![page_article(source, &response.body, &base, sort_url)]
+                } else {
+                    vec![article]
+                }
             } else {
-                RuleEngine::eval_rule_elements(list_rule, &response.body)
-                    .iter()
-                    .enumerate()
-                    .map(|(index, element)| {
-                        rss_article(source, &element_body(element), &base, sort_url, index)
-                    })
-                    .collect()
+                let elements = RuleEngine::eval_rule_elements(list_rule, &response.body);
+                if elements.is_empty() {
+                    fell_back = true;
+                    crate::warning::push(format!(
+                        "the ruleArticles rule matched nothing in {base}; the page is returned as one article"
+                    ));
+                    vec![page_article(source, &response.body, &base, sort_url)]
+                } else {
+                    elements
+                        .iter()
+                        .enumerate()
+                        .map(|(index, element)| {
+                            rss_article(source, &element_body(element), &base, sort_url, index)
+                        })
+                        .collect()
+                }
             };
-            let next = first_value(
-                source.rule_next_page.as_deref().unwrap_or_default(),
-                &response.body,
-                &base,
-            );
+            let next = if fell_back {
+                String::new()
+            } else {
+                first_value(
+                    source.rule_next_page.as_deref().unwrap_or_default(),
+                    &response.body,
+                    &base,
+                )
+            };
             let next_url = if next.is_empty() {
                 String::new()
             } else {
@@ -548,8 +570,14 @@ impl Engine {
     pub fn rss_content(&self, source: &RssSource, article: &RssArticle) -> Result<String> {
         let _attached = self.attach();
         let rule = source.rule_content.as_deref().unwrap_or_default().trim();
-        if rule.is_empty() {
-            return Err(anyhow!("this RSS source has no ruleContent"));
+        // A page article already carries the text it was built from.
+        if let Some(text) = article
+            .content
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            return Ok(text.to_string());
         }
         let mut next = if article.link.trim().is_empty() {
             source.home_url().to_string()
@@ -576,15 +604,31 @@ impl Engine {
             let spec = self.spec(&book_source, &next, "", 1)?;
             let response = self.fetch(&book_source, spec)?;
             let base = response.url.clone();
-            let text = with_source(&book_source, || {
-                RuleEngine::eval_rule_on(rule, &response.body, &base, false)
-                    .into_iter()
-                    .find(|value| !value.trim().is_empty())
-                    .unwrap_or_default()
-            });
+            let text = if rule.is_empty() {
+                String::new()
+            } else {
+                with_source(&book_source, || {
+                    RuleEngine::eval_rule_on(rule, &response.body, &base, false)
+                        .into_iter()
+                        .find(|value| !value.trim().is_empty())
+                        .unwrap_or_default()
+                })
+            };
             let text = text.trim();
             if !text.is_empty() {
                 parts.push(text.to_string());
+            } else {
+                // The rule missed or the source has none: a browser would still
+                // show the page, so return its visible text and stop here.
+                let page = crate::parser::html::page_text(&response.body);
+                let page = page.trim();
+                if !page.is_empty() {
+                    crate::warning::push(format!(
+                        "the ruleContent rule found no text in {base}; the page itself is returned"
+                    ));
+                    parts.push(page.to_string());
+                    break;
+                }
             }
             let next_page = with_source(&book_source, || {
                 first_value(next_rule, &response.body, &base)
@@ -974,6 +1018,35 @@ fn rss_article(
         image,
         read: None,
         variable: None,
+        fallback: false,
+    }
+}
+
+/// One article that stands for the page itself, used when the source's rules
+/// match nothing. The page text is carried in `content` so a host does not
+/// have to fetch it again; a host with a WebView may open `link` instead.
+fn page_article(source: &RssSource, body: &str, base_url: &str, sort: &str) -> RssArticle {
+    let title = crate::parser::html::page_title(body)
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| {
+            let name = source.source_name.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .unwrap_or_else(|| base_url.to_string());
+    let text = crate::parser::html::page_text(body);
+    RssArticle {
+        origin: source.source_url.clone(),
+        sort: sort.trim().to_string(),
+        title,
+        order: 0,
+        link: base_url.to_string(),
+        pub_date: None,
+        description: crate::parser::html::page_description(body),
+        content: (!text.trim().is_empty()).then_some(text),
+        image: None,
+        read: None,
+        variable: None,
+        fallback: true,
     }
 }
 

@@ -4,7 +4,7 @@ use std::thread;
 
 use legado_engine::model::book_chapter::BookChapter;
 use legado_engine::model::book_source::BookSource;
-use legado_engine::model::rss::RssSource;
+use legado_engine::model::rss::{RssArticle, RssSource};
 use legado_engine::pipeline::{Config, Engine};
 
 fn serve() -> (u16, thread::JoinHandle<()>) {
@@ -51,6 +51,13 @@ fn serve() -> (u16, thread::JoinHandle<()>) {
                     "200 OK",
                     "text/html; charset=utf-8",
                     r#"<div class="row"><a href="/book/1">One</a><em>Ana</em></div>"#.to_string(),
+                ),
+                "/dup" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r#"<div class="row"><a href="/book/1">One</a><em>Ana</em></div>
+<div class="row"><a href="/book/1">One</a><em>Ana</em></div>"#
+                        .to_string(),
                 ),
                 "/book/1" => (
                     "200 OK",
@@ -199,6 +206,7 @@ fn the_rss_pipeline() {
         r##"{{
           "sourceName": "local feed",
           "sourceUrl": "http://127.0.0.1:{port}/feed",
+          "singleUrl": true,
           "ruleArticles": "div.item",
           "ruleTitle": "a@text",
           "ruleLink": "a@href",
@@ -235,6 +243,53 @@ fn the_rss_pipeline() {
 
     let text = engine.rss_content(&source, &page.articles[0]).unwrap();
     assert_eq!(text, "Body\nPage two");
+    drop(server);
+}
+
+#[test]
+fn a_missed_rule_returns_the_web_page() {
+    let (port, server) = serve();
+    let source_json = format!(
+        r##"{{
+          "sourceName": "stale feed",
+          "sourceUrl": "http://127.0.0.1:{port}/book/1",
+          "ruleArticles": "div.nope",
+          "ruleTitle": "a@text",
+          "ruleLink": "a@href",
+          "ruleContent": "div.nope"
+        }}"##
+    );
+    let source: RssSource = serde_json::from_str(&source_json).unwrap();
+    let engine = Engine::new(Config {
+        direct: true,
+        timeout_secs: Some(5),
+        ..Config::default()
+    })
+    .unwrap();
+
+    let page = engine.rss_articles(&source, "").unwrap();
+    assert_eq!(page.articles.len(), 1);
+    let article = &page.articles[0];
+    assert!(article.fallback);
+    assert_eq!(article.title, "Detail");
+    assert_eq!(article.link, format!("http://127.0.0.1:{port}/book/1"));
+    assert!(page.next_url.is_empty());
+    let content = article.content.as_deref().unwrap();
+    assert!(content.contains("Intro"));
+
+    // The fallback article carries its text, so no second request is needed.
+    assert_eq!(engine.rss_content(&source, article).unwrap(), content);
+
+    // A host may hand back an article without `content`; the rule still misses,
+    // so the page text is returned instead of an error.
+    let bare = RssArticle {
+        link: format!("http://127.0.0.1:{port}/book/1"),
+        ..Default::default()
+    };
+    assert!(engine
+        .rss_content(&source, &bare)
+        .unwrap()
+        .contains("Intro"));
     drop(server);
 }
 
@@ -299,6 +354,63 @@ fn an_explore_category_can_page() {
 
     let books = engine.explore(&source, &category).unwrap();
     assert_eq!(books[0].author, "page 1");
+    drop(server);
+}
+
+#[test]
+fn a_list_with_duplicates_keeps_one_of_each() {
+    let (port, server) = serve();
+    let source_json = format!(
+        r##"{{
+          "bookSourceName": "dup",
+          "bookSourceUrl": "http://127.0.0.1:{port}",
+          "searchUrl": "/dup?q={{{{key}}}}",
+          "ruleSearch": {{ "bookList": "div.row", "name": "a@text", "author": "em@text", "bookUrl": "a@href" }},
+          "ruleExplore": {{ "bookList": "div.row", "name": "a@text", "author": "em@text", "bookUrl": "a@href" }}
+        }}"##
+    );
+    let source: BookSource = serde_json::from_str(&source_json).unwrap();
+    let engine = Engine::new(Config {
+        direct: true,
+        timeout_secs: Some(5),
+        ..Config::default()
+    })
+    .unwrap();
+
+    let searched = engine.search(&source, "x", 1).unwrap();
+    assert_eq!(searched.len(), 1);
+    assert_eq!(searched[0].name, "One");
+
+    let explored = engine.explore_page(&source, "/dup", "", 1).unwrap();
+    assert_eq!(explored.len(), 1);
+    assert_eq!(explored[0].name, "One");
+    drop(server);
+}
+
+#[test]
+fn an_empty_explore_page_falls_back_to_a_book_detail() {
+    let (port, server) = serve();
+    let source_json = format!(
+        r##"{{
+          "bookSourceName": "detail explore",
+          "bookSourceUrl": "http://127.0.0.1:{port}",
+          "ruleExplore": {{ "bookList": "div.nope", "name": "a@text", "bookUrl": "a@href" }},
+          "ruleBookInfo": {{ "name": "#t@text", "intro": "#intro@text" }}
+        }}"##
+    );
+    let source: BookSource = serde_json::from_str(&source_json).unwrap();
+    let engine = Engine::new(Config {
+        direct: true,
+        timeout_secs: Some(5),
+        ..Config::default()
+    })
+    .unwrap();
+
+    let books = engine.explore_page(&source, "/book/1", "", 1).unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].name, "Detail");
+    assert_eq!(books[0].intro.as_deref(), Some("Intro"));
+    assert_eq!(books[0].book_url, format!("http://127.0.0.1:{port}/book/1"));
     drop(server);
 }
 

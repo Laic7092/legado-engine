@@ -273,7 +273,13 @@ const char *body = legado_rss_content(engine, rss_json, article_json);
 ```
 
 - `nextUrl` 为空表示没有下一页；自动加载时再喂回 `legado_rss_articles`。
-- `singleUrl: true` 或未写 `ruleArticles` 表示 `sourceUrl` 即一篇文章。
+- `singleUrl: true` 只表示该源没有分类列表（`sortUrl` 不用）；文章列表仍按
+  `ruleArticles` 解析。未写 `ruleArticles` 时才把 `sourceUrl` 当作一篇文章。
+- 规则未命中时兜底，不报错：
+  - `ruleArticles` 命中 0 条 → 整页作为一个 `fallback: true` 的文章返回，
+    `title` 取页面标题，`content` 是可见正文，`link` 是页面 URL，`nextUrl` 为空。
+  - `ruleContent` 缺失或求值为空 → 返回整页可见正文。
+  - 宿主可以把 `fallback` 文章交给 WebView，也可以直接显示 `content`。
 - `legado_rss_sources` 返回摘要：`{name, url, group, enabled, comment, sortUrl,
   singleUrl, hasJs}`；`sortUrl` 原样返回，分类 JSON 由宿主解析。
 

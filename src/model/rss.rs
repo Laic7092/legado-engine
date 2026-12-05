@@ -91,6 +91,15 @@ pub struct RssArticle {
     pub image: Option<String>,
     pub read: Option<bool>,
     pub variable: Option<String>,
+    /// True when the source's rules matched nothing and the page itself became
+    /// the article. `content` holds the page text; a host with a WebView may
+    /// open `link` instead.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fallback: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]

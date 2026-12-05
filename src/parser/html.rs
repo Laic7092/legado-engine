@@ -998,6 +998,100 @@ fn collect_text_nodes(el: ElementRef, texts: &mut Vec<String>) {
     }
 }
 
+/// The title a browser would put on the tab: `<title>`, then `og:title`, then
+/// the first `<h1>`.
+pub fn page_title(html: &str) -> Option<String> {
+    let doc = parse_document(html);
+    for selector in ["title", r#"meta[property="og:title"]"#, "h1"] {
+        let Ok(parsed) = Selector::parse(selector) else {
+            continue;
+        };
+        let Some(element) = doc.select(&parsed).next() else {
+            continue;
+        };
+        let text = if selector.starts_with("meta") {
+            element.value().attr("content").map(normalize_ws)
+        } else {
+            Some(element_text(&element))
+        };
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// `meta[name=description]`, then `og:description`.
+pub fn page_description(html: &str) -> Option<String> {
+    let doc = parse_document(html);
+    for selector in [
+        r#"meta[name="description"]"#,
+        r#"meta[property="og:description"]"#,
+    ] {
+        let Ok(parsed) = Selector::parse(selector) else {
+            continue;
+        };
+        let Some(element) = doc.select(&parsed).next() else {
+            continue;
+        };
+        let text = element.value().attr("content").map(normalize_ws);
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// The text a browser would show for the page. Used when a source's rules
+/// match nothing: the page itself becomes the article.
+pub fn page_text(html: &str) -> String {
+    let mut doc = parse_document(html);
+    remove_nodes(&mut doc, "script, style, noscript, template, svg");
+    for selector in ["article", "main", r#"[role="main"]"#, "#content", "body"] {
+        let Ok(parsed) = Selector::parse(selector) else {
+            continue;
+        };
+        let Some(element) = doc.select(&parsed).next() else {
+            continue;
+        };
+        let mut lines = Vec::new();
+        collect_page_lines(element, &mut lines);
+        if !lines.is_empty() {
+            return lines.join("\n");
+        }
+    }
+    String::new()
+}
+
+fn remove_nodes(doc: &mut Html, selector: &str) {
+    let Ok(parsed) = Selector::parse(selector) else {
+        return;
+    };
+    let ids: Vec<_> = doc.select(&parsed).map(|element| element.id()).collect();
+    for id in ids {
+        if let Some(mut node) = doc.tree.get_mut(id) {
+            node.detach();
+        }
+    }
+}
+
+fn collect_page_lines(element: ElementRef, lines: &mut Vec<String>) {
+    for node in element.children() {
+        if let Some(text_node) = node.value().as_text() {
+            let text = normalize_ws(text_node.text.trim());
+            if !text.is_empty() {
+                lines.push(text);
+            }
+        } else if let Some(child) = ElementRef::wrap(node) {
+            collect_page_lines(child, lines);
+        }
+    }
+}
+
+fn element_text(element: &ElementRef) -> String {
+    normalize_ws(&element.text().collect::<Vec<_>>().join(" "))
+}
+
 pub fn select_text_from_element(el: &ElementRef, rule: &str) -> Option<String> {
     let parts = split_top_level(rule, &["@"]).parts;
     let mut current_matches = vec![*el];
@@ -1760,5 +1854,20 @@ mod tests {
         let all = extract_text(&el, "all").unwrap();
         assert!(all.contains("<script>"));
         assert!(all.contains("<style>"));
+    }
+
+    #[test]
+    fn a_page_becomes_readable_text_when_a_rule_misses() {
+        let html = r#"<html><head><title>Page</title><style>.x{color:red}</style>
+            <meta name="description" content="A page"></head>
+            <body><article><h1>Hello</h1><script>var a = 1;</script>
+            <p>Body <b>text</b></p></article><footer>foot</footer></body></html>"#;
+
+        assert_eq!(page_title(html).as_deref(), Some("Page"));
+        assert_eq!(page_description(html).as_deref(), Some("A page"));
+        let text = page_text(html);
+        assert_eq!(text, "Hello\nBody\ntext");
+        assert!(!text.contains("var a"));
+        assert!(!text.contains("foot"));
     }
 }

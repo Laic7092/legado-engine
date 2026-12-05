@@ -816,6 +816,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn real_pagination_shapes_compile_to_the_expected_urls() {
+        let source = BookSource {
+            book_source_url: "https://a.test".to_string(),
+            ..Default::default()
+        };
+        let spec =
+            |rule: &str, page: i32| analyze_url(rule, "", page, "https://a.test", &source).unwrap();
+
+        // `{{page-1}}`: 一读小说 starts at 0.
+        assert_eq!(
+            spec("/xuanhuan/{{page-1}}/", 3).url,
+            "https://a.test/xuanhuan/2/"
+        );
+        // `(page-1)*20`: 豆瓣阅读 / 听小说 offset.
+        assert_eq!(
+            spec("/api?start={{(page-1)*20}}", 3).url,
+            "https://a.test/api?start=40"
+        );
+        // `page{{page}}`: 起点.
+        assert_eq!(
+            spec("/rank/yuepiao/page{{page}}/", 2).url,
+            "https://a.test/rank/yuepiao/page2/"
+        );
+        // `<,{{page}}>`: 百里中文 drops the query on page 1 only.
+        assert_eq!(
+            spec("/bk-list/channel_All/<,?pageindex={{page}}>", 1).url,
+            "https://a.test/bk-list/channel_All/"
+        );
+        assert_eq!(
+            spec("/bk-list/channel_All/<,?pageindex={{page}}>", 3).url,
+            "https://a.test/bk-list/channel_All/?pageindex=3"
+        );
+    }
+
+    #[test]
+    fn a_post_body_is_paginated_too() {
+        let source = BookSource {
+            book_source_url: "https://a.test".to_string(),
+            ..Default::default()
+        };
+        let spec = analyze_url(
+            r#"https://a.test/top,{"method":"POST","body":"bid=1&type=0&page={{page-1}}"}"#,
+            "",
+            3,
+            "https://a.test",
+            &source,
+        )
+        .unwrap();
+        assert_eq!(spec.method, HttpMethod::POST);
+        assert_eq!(spec.body.as_deref(), Some("bid=1&type=0&page=2"));
+    }
+
+    #[test]
     fn java_url_encoder_honours_charset() {
         assert_eq!(java_url_encoder("剑来", Some("gbk")), "%BD%A3%C0%B4");
         assert_eq!(
