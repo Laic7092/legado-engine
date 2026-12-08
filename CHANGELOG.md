@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.6.0
+
+### 新增
+
+- `legado serve`：单文件 HTTP 服务（`--features http`），默认 `127.0.0.1:8787`。
+  首次启动生成 `0600` token，所有 `/v1` 请求走 `Authorization: Bearer`；
+  loopback 之外没有 token 拒绝启动。
+- `/v1`：`version`、`capabilities`、`sources`（注册 / 列表 / 删除）、`import`、
+  `search`、`explore`、`info`、`toc`、`content`、`cover`、`image`、`replace`、
+  `rss/articles`、`rss/content`、`download`、`jobs`、`calls`。
+- 源注册表 `sources.json`（原子写、`0600`、启动校验）；可直接用 `sourceId`
+  引用，不必每次传完整书源。
+- 按调用取消：`DELETE /v1/calls/{id}`；同步调用返回 `499`，下载任务转为
+  `cancelled`。下载是异步任务，支持流式取文件。
+- 生产保护：请求体上限、拒绝压缩请求体、并发 / 速率限制、调用与下载截止时间、
+  SSRF 检查（含 DNS，`--allow-private-networks` 可关）、storage `0700`、token
+  常量时间比较、访问日志不记录 token / body。
+- `legado token`、`scripts/install.sh`、`scripts/public-cloudflared.sh`、
+  `scripts/public-tailscale.sh`，以及 systemd --user unit。
+- HTTP 集成测试：鉴权、源注册、搜索 / 详情 / 目录 / 正文、按调用取消、下载任务、
+  请求体上限、SSRF、文件权限。
+
 ## 0.5.1
 
 ### 修复

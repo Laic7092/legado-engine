@@ -1,6 +1,6 @@
 [package]
 name = "legado-engine"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 description = "Legado (阅读3.0) book-source rules and JavaScript, behind a C ABI"
@@ -12,12 +12,30 @@ categories = ["parser-implementations", "api-bindings"]
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = []
+# The HTTP server is optional so mobile / desktop hosts keep the C ABI lean.
+http = [
+    "dep:clap",
+    "dep:futures-util",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tokio-util",
+    "dep:tracing-subscriber",
+]
+
+[[bin]]
+name = "legado"
+path = "src/bin/legado.rs"
+required-features = ["http"]
+
 [profile.release]
 codegen-units = 1
 
 [dependencies]
 anyhow = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "signal", "fs", "io-util"] }
 tracing = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -51,6 +69,15 @@ url = "2"
 sxd-xpath = "0.4"
 sxd-document = "0.3"
 thiserror = "1"
+
+# Only pulled in with the `http` feature (the `legado` binary).
+clap = { version = "4", features = ["derive", "env"], optional = true }
+futures-util = { version = "0.3", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["server", "server-graceful", "http1", "tokio"], optional = true }
+tokio-util = { version = "0.7", features = ["io"], optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

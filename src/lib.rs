@@ -2,6 +2,8 @@ pub mod abi;
 pub mod cancel;
 pub mod crawler;
 pub mod error;
+#[cfg(feature = "http")]
+pub mod http;
 pub mod import;
 pub mod model;
 pub mod parser;

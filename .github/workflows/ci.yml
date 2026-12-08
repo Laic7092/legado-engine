@@ -17,6 +17,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --features http --all-targets -- -D warnings
       - run: cargo test --lib
       - run: cargo test --test online
       - run: cargo test --test download
@@ -30,5 +31,7 @@ jobs:
       - run: cargo test --test login_check
       - run: cargo test --test paging
       - run: cargo test --test fetcher
+      - run: cargo test --features http --test http
+      - run: cargo build --release --features http --bin legado
       - run: cargo build --release --lib
       - run: make test-c

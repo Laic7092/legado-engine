@@ -19,8 +19,19 @@ let text = engine.content(&source, &book, &toc[0])?;   // 原文，未净化
 
 ## 部署
 
-C ABI 是主接口，HTTP 只服务 Web。单文件 `legado`（规划）+ Cloudflare Tunnel /
-Tailscale；无 Docker、无桌面 App。见 [`docs/deployment.md`](docs/deployment.md)。
+C ABI 是主接口；`legado serve` 是可选 feature 的单文件 HTTP 服务，默认
+`127.0.0.1:8787`，由 cloudflared / tailscale / 反代终止 TLS。无 Docker、无桌面
+App、无 WASM。
+
+```sh
+cargo build --release --features http --bin legado
+legado serve --listen 127.0.0.1:8787 --storage ~/.local/share/legado
+legado token --storage ~/.local/share/legado
+```
+
+`scripts/install.sh` 负责构建安装；`scripts/public-cloudflared.sh` /
+`scripts/public-tailscale.sh` 一键公网。API、token、限制和安全模型见
+[`docs/deployment.md`](docs/deployment.md)。
 
 ## 功能
 
@@ -41,9 +52,13 @@ Tailscale；无 Docker、无桌面 App。见 [`docs/deployment.md`](docs/deploym
 cargo build --release --lib    # target/release/liblegado_engine.a
 cargo rustc --release --lib -- --print native-static-libs   # 需要的系统库
 
-make lint     # cargo fmt --check + cargo clippy -D warnings
-make test     # 单元测试 + 本地 HTTP 全流程测试
-make test-c   # 用 C 程序调用一遍 C ABI
+cargo build --release --features http --bin legado   # HTTP 服务
+make serve
+
+make lint       # fmt + clippy（含 http feature）
+make test       # 单元测试 + 本地 HTTP 全流程测试
+make test-http  # 只跑 HTTP 集成测试
+make test-c     # 用 C 程序调用一遍 C ABI
 ```
 
 ## C ABI
@@ -155,5 +170,6 @@ make test-c   # 用 C 程序调用一遍 C ABI
 | `src/import.rs` | 分享链接 / base64 / URL → 规则数组 |
 | `src/pipeline.rs` | 搜索、详情、目录、正文、下载、订阅源、导入 |
 | `src/abi.rs` | C ABI |
+| `src/http/` | 可选 HTTP 服务：token、源注册表、限流、取消、下载任务 |
 | `src/service/` | 浏览器登录接口（未实现） |
 | `docs/deployment.md` | 部署、HTTP 契约、安全 |

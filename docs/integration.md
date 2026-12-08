@@ -7,8 +7,8 @@
 
 ## 部署
 
-C ABI 是主接口；Web 用单文件 HTTP 服务（规划）。部署、`/v1`、安全见
-[`deployment.md`](deployment.md)。
+C ABI 是主接口；Web 用单文件 HTTP 服务（`--features http`）。部署、`/v1`、
+安全见 [`deployment.md`](deployment.md)。
 
 ## 生命周期
 
