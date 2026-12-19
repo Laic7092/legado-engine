@@ -47,7 +47,9 @@ void legado_cancel_scope_free(LegadoCancel *scope);
 char *legado_last_error(const LegadoEngine *engine);
 
 /* "cancelled", "timeout", "network", "http_status", "rule", "login",
- * "config", "unsupported", "internal", or "" after a successful call. */
+ * "config", "browser_required", "unsupported", "internal", or "" after a
+ * successful call. When "browser_required" or "login" is returned, call
+ * legado_take_browser_requests() on the same thread for the request details. */
 char *legado_last_error_code(const LegadoEngine *engine);
 
 /* One summary per source, including `exploreScreen` (the discover filter panel). */
@@ -114,6 +116,22 @@ char *legado_cookie_header(LegadoEngine *engine, const char *source_json,
 
 char *legado_set_cookie(LegadoEngine *engine, const char *source_json,
                         const char *url, const char *cookie);
+
+/* Browser requests made by this thread (also those behind a browser_required
+ * failure): a JSON array of {url, method, headers, body, webJs, delayMs,
+ * reason, awaitResult}. Taking them clears the queue. */
+char *legado_take_browser_requests(void);
+
+/* Consumes a WebView capture: {"requestUrl", "finalUrl", "body", "status",
+ * "headers", "cookies":[{name,value,domain,path,secure,httpOnly}]}. Cookies
+ * enter the source jar; the body answers the next retry of requestUrl; browser
+ * await calls continue. */
+char *legado_webview_result(LegadoEngine *engine, const char *source_json,
+                            const char *result_json);
+
+/* The source's stored cookies as a JSON array (same Cookie shape). */
+char *legado_cookies(LegadoEngine *engine, const char *source_json);
+char *legado_clear_cookies(LegadoEngine *engine, const char *source_json);
 
 char *legado_eval(LegadoEngine *engine, const char *source_json,
                   const char *script, const char *input,

@@ -87,19 +87,29 @@ impl BookSource {
             ("exploreUrl", self.explore_url.as_deref()),
         ] {
             if url.is_some_and(|url| url.contains("webView")) {
-                issues.push(format!(
-                    "{label} asks for the platform's browser (webView), which the engine cannot drive"
+                warnings.push(format!(
+                    "{label} asks for the host browser (webView); requests return browser_required"
                 ));
             }
         }
         let content = self.rule_content.clone().unwrap_or_default();
-        for (label, rule) in [
-            ("ruleContent.payAction", content.pay_action.as_deref()),
-            ("loginUrl", self.login_url.as_deref()),
-        ] {
-            if rule.is_some_and(|rule| !rule.trim().is_empty()) {
-                warnings.push(format!("{label} is accepted but not applied by the engine"));
-            }
+        if content
+            .pay_action
+            .as_deref()
+            .is_some_and(|rule| !rule.trim().is_empty())
+        {
+            warnings.push(
+                "ruleContent.payAction is accepted but not applied by the engine".to_string(),
+            );
+        }
+        if self
+            .login_url
+            .as_deref()
+            .is_some_and(|rule| !rule.trim().is_empty())
+        {
+            warnings.push(
+                "loginUrl is handled by the host browser flow (login/browser_required)".to_string(),
+            );
         }
         if self.rule_review.as_ref().is_some_and(|rule| {
             !rule

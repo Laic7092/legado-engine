@@ -72,7 +72,8 @@ make test-c     # 用 C 程序调用一遍 C ABI
 | 图片 | `legado_cover`、`legado_image`、`legado_free_bytes` |
 | 订阅源 | `legado_rss_sources`、`legado_rss_articles`、`legado_rss_content` |
 | 导入 / 净化 | `legado_import`、`legado_replace` |
-| 下载 / 会话 | `legado_download`、`legado_cookie_header`、`legado_set_cookie` |
+| 下载 / 会话 | `legado_download`、`legado_cookie_header`、`legado_set_cookie`、`legado_cookies`、`legado_clear_cookies` |
+| 浏览器桥 | `legado_take_browser_requests`、`legado_webview_result` |
 | 调试 / 元数据 | `legado_eval`、`legado_eval_rule`、`legado_sources`、`legado_validate_source`、`legado_take_events`、`legado_last_error`、`legado_last_error_code` |
 
 约定：
@@ -126,10 +127,16 @@ make test-c     # 用 C 程序调用一遍 C ABI
 - HTTP 走 reqwest，不经宿主网络栈。系统代理支持 Windows 注册表、macOS
   `networksetup`、GNOME `gsettings`，其余平台读 `HTTPS_PROXY` 等环境变量。
 - TLS 不校验证书与主机名（与 Legado 一致）。
-- `java.startBrowser*` / `webView` 未实现。登录态用 `legado_set_cookie` 注入，
-  或在 `jsLib` 里用 `java.post` 登录；二者共用同一 cookie jar。
-- 下载型书源（`bookSourceType` 3）无章节：`legado_info` 的 `downloadUrls` 每行
-  `名称::URL`，交由 `legado_download`；`charset` 按响应头、BOM、`<meta>`、UTF-8、
+- 浏览器 / 登录：`webView: true`、`java.startBrowser*`、401/403 登录表单和常见
+  Cloudflare 挑战会返回错误码 `browser_required`，并把请求描述放进
+  `legado_take_browser_requests()`；宿主在 WebView 里完成登录 / 验证后，用
+  `legado_webview_result()` 交回最终 URL、HTML 和 cookies，再重试原调用。
+  `loginCheckJs` 在状态码判断之前运行，因此 401/403 响应也能被书源改写。
+  普通 Cookie 仍可用 `legado_set_cookie` / `legado_webview_result` 导入，
+  与 `java.post` 共用同一 per-source jar。
+- 下载型书源（`bookSourceType` 3）无章节：`legado_info` 会返回 `sourceType` 与
+  `downloadUrls`（每行 `名称::URL`），`legado_toc` 会明确报错，宿主应直接走
+  `legado_download`；`charset` 按响应头、BOM、`<meta>`、UTF-8、
   GB18030、Big5 依次嗅探。文本型源（类型 0）可同时带 `downloadUrls`。
 - 漫画源（`bookSourceType` 2）按图片处理：`legado_content_ex` 的 `images` 是页面地址
   列表（`legado_content` 返回换行拼接的地址），取图用 `legado_image`（带书源
@@ -157,7 +164,8 @@ make test-c     # 用 C 程序调用一遍 C ABI
   规则会进 `warnings`（错误码 `rule`），不再静默返回空。
 - 浏览器 / WebView 宿主：引擎走自己的 reqwest，不继承浏览器的代理 / PAC / cookie /
   UA；代理只能在 `legado_open` 配置（HTTP / HTTPS），移动端不检测系统代理，
-  运行中不可切换。部署见 [`docs/deployment.md`](docs/deployment.md)。
+  运行中不可切换。WebView 的登录态由宿主通过 `legado_webview_result` 显式交回，
+  挑战页内容也可作为一次响应回填；部署见 [`docs/deployment.md`](docs/deployment.md)。
 
 ## 目录
 
@@ -171,5 +179,5 @@ make test-c     # 用 C 程序调用一遍 C ABI
 | `src/pipeline.rs` | 搜索、详情、目录、正文、下载、订阅源、导入 |
 | `src/abi.rs` | C ABI |
 | `src/http/` | 可选 HTTP 服务：token、源注册表、限流、取消、下载任务 |
-| `src/service/` | 浏览器登录接口（未实现） |
+| `src/service/` | `browser_required` 请求描述、WebView 结果与 Cookie 结构 |
 | `docs/deployment.md` | 部署、HTTP 契约、安全 |

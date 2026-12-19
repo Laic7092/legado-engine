@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::cell::RefCell;
 
 #[derive(Debug, Clone, Default)]
 pub struct ShowBrowserRequest {
@@ -12,14 +12,39 @@ pub struct ShowBrowserRequest {
     pub external_window: bool,
     pub book_source_url: Option<String>,
     pub await_panel_id: Option<String>,
+    /// HTTP method a URL-option `webView` request needs (empty means GET).
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+    pub web_js: Option<String>,
+    pub delay_ms: u64,
+    /// `webView`, `challenge`, `login` or `browser`.
+    pub reason: Option<String>,
 }
 
-static PENDING: Mutex<Option<ShowBrowserRequest>> = Mutex::new(None);
+thread_local! {
+    static PENDING: RefCell<Vec<ShowBrowserRequest>> = const { RefCell::new(Vec::new()) };
+}
 
 pub fn set_show_browser_request(request: ShowBrowserRequest) {
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
+    PENDING.with(|pending| pending.borrow_mut().push(request));
+}
+
+pub fn has_show_browser_request() -> bool {
+    PENDING.with(|pending| !pending.borrow().is_empty())
 }
 
 pub fn take_show_browser_request() -> Option<ShowBrowserRequest> {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).take()
+    PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if pending.is_empty() {
+            None
+        } else {
+            Some(pending.remove(0))
+        }
+    })
+}
+
+pub fn take_show_browser_requests() -> Vec<ShowBrowserRequest> {
+    PENDING.with(|pending| std::mem::take(&mut *pending.borrow_mut()))
 }

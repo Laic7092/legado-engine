@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.6.1
+
+### 新增
+
+- 通用 WebView / 登录桥：`webView: true`、`java.startBrowser*`、401/403 登录表单
+  和常见 Cloudflare 挑战返回 `browser_required`，请求描述由
+  `legado_take_browser_requests()` 取出；宿主用 `legado_webview_result()` 交回
+  最终 HTML / URL / cookies 后重试原调用。
+- Cookie 会话 ABI：`legado_cookies` / `legado_clear_cookies`；
+  `legado_webview_result` 支持带 `domain` / `path` / `secure` / `httpOnly`
+  的完整 Cookie 同步。
+- `legado_info` 返回 `sourceType`；文件型书源（3）的 `legado_toc` 给出明确提示，
+  引导宿主使用 `downloadUrls` + `legado_download`。
+- `loginCheckJs` 现在在 HTTP 状态码判断之前运行，401/403 响应也能被书源改写。
+
+### 修复
+
+- `java.startBrowserAwait` 在成功重试后直接返回抓取到的页面，不再重复联网。
+- `source.login()` 在有 `loginUrl` 时触发宿主浏览器请求，而不是只留下一个事件。
+
+
 ## 0.6.0
 
 ### 新增

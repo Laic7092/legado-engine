@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{anyhow, Context, Result};
 use encoding_rs::Encoding;
@@ -15,6 +16,8 @@ use crate::model::rss::{RssArticle, RssSource};
 use crate::model::search::SearchBook;
 use crate::parser::js::{self, with_source};
 use crate::parser::rule_engine::RuleEngine;
+use crate::service::source_browser::{self, BrowserPage, WebViewResult};
+use crate::service::webview_cookies::CookieRecord;
 use crate::warning;
 
 #[derive(Debug, Clone, Default)]
@@ -34,6 +37,10 @@ pub struct Engine {
     direct: bool,
     cancel: Canceller,
     js: js::JsEngine,
+    /// Pages captured by the host WebView, keyed by the request URL. A retry
+    /// after `browser_required` consumes the response instead of hitting the
+    /// site again without the browser's cookies.
+    rendered: Mutex<HashMap<String, FetchResponse>>,
 }
 
 /// Guards that keep a call bound to its engine; dropping it releases both.
@@ -132,6 +139,7 @@ impl Engine {
             direct: config.direct,
             cancel: Canceller::new(),
             js,
+            rendered: Mutex::new(HashMap::new()),
         })
     }
 
@@ -154,12 +162,33 @@ impl Engine {
         }
     }
 
+    fn take_rendered(&self, url: &str) -> Option<FetchResponse> {
+        self.rendered
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(url)
+    }
+
     fn fetch(&self, source: &BookSource, spec: RequestSpec) -> Result<FetchResponse> {
+        if let Some(cached) = self.take_rendered(&spec.url) {
+            let response = self.login_check(source, cached);
+            if source_browser::looks_like_challenge(&response) {
+                source_browser::queue_for_spec(source, &spec, "challenge");
+                return Err(source_browser::browser_required(
+                    "the captured browser page is still a challenge",
+                ));
+            }
+            if response.status >= 400 {
+                return Err(http_status_error(&response));
+            }
+            return Ok(response);
+        }
         if spec.web_view {
-            return Err(anyhow!(
+            source_browser::queue_for_spec(source, &spec, "webView");
+            return Err(source_browser::browser_required(format!(
                 "this URL needs the platform's browser (webView): {}",
                 spec.url
-            ));
+            )));
         }
         cancel::check()?;
         let context = self.context(source, spec.proxy.as_deref())?;
@@ -167,35 +196,40 @@ impl Engine {
             .rt
             .block_on(context.session.request(
                 &context.client,
-                spec,
+                spec.clone(),
                 source.concurrent_rate.as_deref(),
             ))
             .context("request the source")?;
-        if response.status >= 400 {
-            return Err(anyhow!(
-                "the source answered {} for {}",
-                response.status,
-                response.url
-            ));
-        }
+        // `loginCheckJs` must see 401/403 bodies too: sources rewrite a login
+        // page or JSON envelope before status codes are judged.
         let response = self.login_check(source, response);
+        if source_browser::looks_like_challenge(&response) {
+            source_browser::queue_for_spec(source, &spec, "challenge");
+            return Err(source_browser::browser_required(format!(
+                "the site answered with an interactive challenge for {}",
+                response.url
+            )));
+        }
         if response.status >= 400 {
-            // The body is often the only place the server says *why* (captcha,
-            // rate limit, login wall). It used to be thrown away.
-            let snippet = response.body.trim();
-            if snippet.is_empty() {
+            if source_browser::looks_like_login_page(&response) && source.login_url.is_some() {
+                let login_url = source_browser::login_browser_url(source, &response.url);
+                let mut login_spec = spec.clone();
+                login_spec.url = login_url;
+                login_spec.method = crate::crawler::fetcher::HttpMethod::GET;
+                login_spec.body = None;
+                source_browser::queue_for_spec(source, &login_spec, "login");
+                return Err(source_browser::browser_required(format!(
+                    "the source needs a login for {}",
+                    response.url
+                )));
+            }
+            if response.status == 401 {
                 return Err(anyhow!(
-                    "the source answered {} for {}",
-                    response.status,
+                    "login required: the source answered 401 for {}",
                     response.url
                 ));
             }
-            return Err(anyhow!(
-                "the source answered {} for {}: {}",
-                response.status,
-                response.url,
-                snippet.chars().take(240).collect::<String>()
-            ));
+            return Err(http_status_error(&response));
         }
         Ok(response)
     }
@@ -250,19 +284,22 @@ impl Engine {
     }
 
     pub fn search(&self, source: &BookSource, key: &str, page: i32) -> Result<Vec<SearchBook>> {
-        let _attached = self.attach();
-        ensure_supported(source)?;
-        let url = source
-            .search_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .ok_or_else(|| anyhow!("this source has no searchUrl"))?;
-        let spec = self.spec(source, url, key, page)?;
-        let response = self.fetch(source, spec)?;
-        Ok(self
-            .rules
-            .search_books(source, &response.body, &response.url))
+        let result = {
+            let _attached = self.attach();
+            ensure_supported(source)?;
+            let url = source
+                .search_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .ok_or_else(|| anyhow!("this source has no searchUrl"))?;
+            let spec = self.spec(source, url, key, page)?;
+            let response = self.fetch(source, spec)?;
+            Ok(self
+                .rules
+                .search_books(source, &response.body, &response.url))
+        };
+        browser_wrap(result)
     }
 
     pub fn explore_page(
@@ -272,13 +309,16 @@ impl Engine {
         key: &str,
         page: i32,
     ) -> Result<Vec<SearchBook>> {
-        let _attached = self.attach();
-        ensure_supported(source)?;
-        let spec = self.spec(source, url, key, page.max(1))?;
-        let response = self.fetch(source, spec)?;
-        Ok(self
-            .rules
-            .explore_books(source, &response.body, &response.url))
+        let result = {
+            let _attached = self.attach();
+            ensure_supported(source)?;
+            let spec = self.spec(source, url, key, page.max(1))?;
+            let response = self.fetch(source, spec)?;
+            Ok(self
+                .rules
+                .explore_books(source, &response.body, &response.url))
+        };
+        browser_wrap(result)
     }
 
     pub fn explore(&self, source: &BookSource, url: &str) -> Result<Vec<SearchBook>> {
@@ -286,23 +326,27 @@ impl Engine {
     }
 
     pub fn info(&self, source: &BookSource, book_url: &str) -> Result<Book> {
-        let _attached = self.attach();
-        ensure_supported(source)?;
-        let spec = self.spec(source, book_url, "", 1)?;
-        let response = self.fetch(source, spec)?;
-        let mut book = self
-            .rules
-            .book_info(source, &response.body, &response.url, book_url);
-        if book.book_url.trim().is_empty() {
-            book.book_url = book_url.to_string();
-        }
-        if book.origin.trim().is_empty() {
-            book.origin = source.book_source_url.clone();
-        }
-        if book.origin_name.is_none() {
-            book.origin_name = Some(source.book_source_name.clone());
-        }
-        Ok(book)
+        let result = {
+            let _attached = self.attach();
+            ensure_supported(source)?;
+            let spec = self.spec(source, book_url, "", 1)?;
+            let response = self.fetch(source, spec)?;
+            let mut book = self
+                .rules
+                .book_info(source, &response.body, &response.url, book_url);
+            if book.book_url.trim().is_empty() {
+                book.book_url = book_url.to_string();
+            }
+            if book.origin.trim().is_empty() {
+                book.origin = source.book_source_url.clone();
+            }
+            if book.origin_name.is_none() {
+                book.origin_name = Some(source.book_source_name.clone());
+            }
+            book.source_type = Some(source.book_source_type.unwrap_or(0));
+            Ok(book)
+        };
+        browser_wrap(result)
     }
 
     pub fn toc(&self, source: &BookSource, book: &Book) -> Result<Vec<BookChapter>> {
@@ -314,21 +358,27 @@ impl Engine {
     pub fn toc_outcome(&self, source: &BookSource, book: &Book) -> Result<TocOutcome> {
         let _attached = self.attach();
         let collected = warning::collect(|| self.toc_pages(source, book));
-        let (chapters, truncated) = collected.value?;
-        // Keep them in the sink too: a host still calling `legado_toc` can
-        // collect them through `legado_take_events`.
         for message in &collected.warnings {
             warning::push(message.clone());
         }
-        Ok(TocOutcome {
-            chapters,
-            truncated,
-            warnings: collected.warnings,
-        })
+        let outcome = match collected.value {
+            Ok((chapters, truncated)) => Ok(TocOutcome {
+                chapters,
+                truncated,
+                warnings: collected.warnings,
+            }),
+            Err(error) => Err(error),
+        };
+        browser_wrap(outcome)
     }
 
     fn toc_pages(&self, source: &BookSource, book: &Book) -> Result<(Vec<BookChapter>, bool)> {
         ensure_supported(source)?;
+        if source.book_source_type.unwrap_or(0) == 3 {
+            return Err(anyhow!(
+                "this is a file book source (bookSourceType 3): it has no toc, download its downloadUrls instead"
+            ));
+        }
         let mut next = book
             .toc_url
             .as_deref()
@@ -408,18 +458,21 @@ impl Engine {
     ) -> Result<ContentOutcome> {
         let _attached = self.attach();
         let collected = warning::collect(|| self.content_pages(source, book, chapter));
-        let (text, title, images, next_url, truncated) = collected.value?;
         for message in &collected.warnings {
             warning::push(message.clone());
         }
-        Ok(ContentOutcome {
-            text,
-            title,
-            images,
-            next_url,
-            truncated,
-            warnings: collected.warnings,
-        })
+        let outcome = match collected.value {
+            Ok((text, title, images, next_url, truncated)) => Ok(ContentOutcome {
+                text,
+                title,
+                images,
+                next_url,
+                truncated,
+                warnings: collected.warnings,
+            }),
+            Err(error) => Err(error),
+        };
+        browser_wrap(outcome)
     }
 
     fn content_pages(
@@ -652,15 +705,18 @@ impl Engine {
         input: &str,
         base_url: &str,
     ) -> Result<String> {
-        let _attached = self.attach();
-        crate::parser::js::with_source(source, || {
-            crate::parser::js::eval_js_with_bindings(
-                script,
-                input,
-                base_url,
-                &std::collections::HashMap::new(),
-            )
-        })
+        let result = {
+            let _attached = self.attach();
+            crate::parser::js::with_source(source, || {
+                crate::parser::js::eval_js_with_bindings(
+                    script,
+                    input,
+                    base_url,
+                    &std::collections::HashMap::new(),
+                )
+            })
+        };
+        browser_wrap(result)
     }
 
     pub fn eval_rule(
@@ -784,6 +840,111 @@ impl Engine {
         let url = url::Url::parse(url).context("parse the cookie url")?;
         let context = self.context(source, None)?;
         context.session.cookies.set(&url, cookie)
+    }
+
+    pub fn cookies(&self, source: &BookSource) -> Result<Vec<CookieRecord>> {
+        let context = self.context(source, None)?;
+        Ok(context.session.cookies.snapshot())
+    }
+
+    pub fn clear_cookies(&self, source: &BookSource) -> Result<()> {
+        let context = self.context(source, None)?;
+        context.session.cookies.clear()
+    }
+
+    fn import_cookie_records(
+        &self,
+        source: &BookSource,
+        request_url: &str,
+        cookies: &[CookieRecord],
+    ) -> Result<()> {
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        let fallback_url = url::Url::parse(request_url)
+            .with_context(|| format!("parse the cookie url {request_url}"))?;
+        let context = self.context(source, None)?;
+        for cookie in cookies {
+            let name = cookie.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let path = if cookie.path.trim().is_empty() {
+                "/"
+            } else {
+                cookie.path.trim()
+            };
+            context.session.cookies.set_detailed(
+                name,
+                &cookie.value,
+                cookie.domain.trim(),
+                path,
+                cookie.secure,
+                cookie.http_only,
+                &fallback_url,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Consumes a page captured by the host WebView plus its cookies. The
+    /// captured page is cached for the next retry of the same request URL.
+    pub fn provide_webview(&self, source: &BookSource, result: WebViewResult) -> Result<()> {
+        let _attached = self.attach();
+        let request_url = result.request_url.trim();
+        if request_url.is_empty() {
+            return Err(anyhow!("webView result has no requestUrl"));
+        }
+        let final_url = result
+            .final_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(request_url);
+        self.import_cookie_records(source, final_url, &result.cookies)?;
+        source_browser::mark_completed(
+            &source.book_source_url,
+            request_url,
+            BrowserPage {
+                url: final_url.to_string(),
+                body: result.body.clone(),
+            },
+        );
+        if !result.body.trim().is_empty() {
+            let status = result.status.unwrap_or(200);
+            let mut headers: Vec<(String, String)> = result
+                .headers
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            let has_content_type = headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("content-type"));
+            if !has_content_type {
+                headers.push((
+                    "Content-Type".to_string(),
+                    "text/html; charset=utf-8".to_string(),
+                ));
+            }
+            let response = FetchResponse {
+                url: final_url.to_string(),
+                status,
+                body: result.body.clone(),
+                raw_body: Vec::new(),
+                content_type: Some("text/html; charset=utf-8".to_string()),
+                headers,
+                is_successful: (200..400).contains(&status),
+            };
+            let mut rendered = self
+                .rendered
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            rendered.insert(request_url.to_string(), response.clone());
+            if final_url != request_url {
+                rendered.insert(final_url.to_string(), response);
+            }
+        }
+        Ok(())
     }
 
     fn context(
@@ -1085,5 +1246,44 @@ fn ensure_supported(source: &BookSource) -> Result<()> {
     match crate::model::book_source::source_support(source) {
         Ok(()) => Ok(()),
         Err(message) => Err(anyhow!(message)),
+    }
+}
+
+fn browser_wrap<T>(result: Result<T>) -> Result<T> {
+    if !crate::service::book_service::has_show_browser_request() {
+        return result;
+    }
+    match result {
+        Ok(_) => Err(source_browser::browser_required(
+            "the source requested the host browser",
+        )),
+        Err(error) => {
+            if error
+                .downcast_ref::<source_browser::BrowserRequired>()
+                .is_some()
+            {
+                Err(error)
+            } else {
+                Err(source_browser::browser_required(format!("{error:#}")))
+            }
+        }
+    }
+}
+
+fn http_status_error(response: &FetchResponse) -> anyhow::Error {
+    let snippet = response.body.trim();
+    if snippet.is_empty() {
+        anyhow!(
+            "the source answered {} for {}",
+            response.status,
+            response.url
+        )
+    } else {
+        anyhow!(
+            "the source answered {} for {}: {}",
+            response.status,
+            response.url,
+            snippet.chars().take(240).collect::<String>()
+        )
     }
 }

@@ -94,7 +94,7 @@ impl ApiError {
             Code::Rule => StatusCode::UNPROCESSABLE_ENTITY,
             Code::Login => StatusCode::FORBIDDEN,
             Code::Config => StatusCode::BAD_REQUEST,
-            Code::Unsupported => StatusCode::NOT_IMPLEMENTED,
+            Code::Browser | Code::Unsupported => StatusCode::NOT_IMPLEMENTED,
             Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let code = match code {

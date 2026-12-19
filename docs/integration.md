@@ -109,7 +109,9 @@ if (!json) {
 引擎走自己的 reqwest，不经过浏览器 / WebView 的网络栈：
 
 - 浏览器里配置的代理、PAC、cookie、UA 对引擎无效；反过来，浏览器登录得到的
-  cookie 需要 `legado_set_cookie` 注入（`webview_cookies` 目前只有结构体，未接线）。
+  cookie 需要宿主交回（`legado_set_cookie` 或带 domain/path 的
+  `legado_webview_result`）。`webView` / 登录 / 挑战页通过 `browser_required`
+  由宿主 WebView 执行并把最终页面与 cookies 交回。
 - 宿主是 WebView / Electron 等时，只能在打开引擎时显式传 `proxy`；没有
   「把请求交给宿主 fetch」的 transport 回调。
 - WASM 目标当前不可用（tokio 多线程、socket、QuickJS、静态库加载都不适配）。
@@ -188,8 +190,9 @@ int main(void) {
 
 ## 下载
 
-文件型书源（`bookSourceType: 3`）无章节，下载链接在 `ruleBookInfo.downloadUrls`，
-每行一条（裸 URL 亦可）：
+文件型书源（`bookSourceType: 3`）无章节，`legado_info` 会带上 `sourceType: 3`，
+下载链接在 `ruleBookInfo.downloadUrls`，每行一条（裸 URL 亦可）；`legado_toc`
+会直接报错提示改用下载。文本型源（类型 0）可能同时有章节和 `downloadUrls`：
 
 ```
 TXT::https://download.example/books/1.txt
@@ -204,16 +207,48 @@ const char *done = legado_download(engine, source_json, url, "/tmp/book.txt");
 父目录自动创建；先写 `dest.part` 再 rename。字节原样落盘，`charset` 依次按响应头、
 BOM、UTF-8 合法性、GB18030 嗅探。请求使用书源的 header / cookie / 代理。
 
-## 登录
+## 登录与 WebView 桥
 
 1. 书源自登：在 `jsLib` 里用 `java.post` 提交表单，Cookie 与规则请求共用同一
    per-source jar。示例见 [`sources/wenku8.json`](../sources/wenku8.json)。
-2. 宿主注入：WebView 登录后把 Cookie 交给引擎：
+2. 宿主 WebView：当 `legado_search` / `legado_info` / `legado_toc` /
+   `legado_content` / `legado_eval` 返回 `NULL` 且
+   `legado_last_error_code()` 为 `browser_required`（或 `login`）时，在**调用
+   同一线程**取请求队列：
+
+```c
+char *requests = legado_take_browser_requests(); /* JSON array */
+```
+
+每个请求描述 `{url, method, headers, body, title, webJs, delayMs, reason,
+awaitResult, bookSourceUrl}`；`reason` 是 `webView` / `challenge` / `login` /
+`browser`。宿主在 WebView 里打开它，完成后把抓到的页面和 cookies 交回：
+
+```c
+char *result = legado_webview_result(engine, source_json,
+    "{\"requestUrl\":\"https://example.test/search?q=x\","
+    "\"finalUrl\":\"https://example.test/search?q=x\","
+    "\"body\":\"<html>…</html>\",\"status\":200,"
+    "\"cookies\":[{\"name\":\"sid\",\"value\":\"…\","
+    "\"domain\":\".example.test\",\"path\":\"/\","
+    "\"secure\":true,\"httpOnly\":true}]}");
+```
+
+`body` 非空时，下一次对同一 `requestUrl` 的调用直接使用它作为响应（不会再请求
+站点）；`cookies` 进入该源 cookie jar；`java.startBrowserAwait` /
+`java.startBrowser` 在重试时看到已完成标记后继续执行。之后重试原来的
+`legado_search` / `legado_content` 即可。队列是线程局部的：必须在执行原调用的
+线程上取走；宿主异步模块应在 `run` 闭包里读完并随错误 / 结果一起带回。
+
+普通 Cookie 也可以直接注入：
 
 ```c
 legado_set_cookie(engine, source_json, source_url, cookie_header);
 ```
 
+`legado_set_cookie` 适合 `name=value` 手工维护；WebView 同步建议用
+`legado_webview_result`，它能保留 `domain` / `path` / `secure` / `httpOnly`。
+`legado_cookies` 返回当前 jar 的全部记录，`legado_clear_cookies` 清空该源。
 需要登录态的图片等资源，用 `legado_cookie_header` 取 Cookie 后自行请求。
 
 ## 发现页翻页
@@ -312,6 +347,10 @@ extern fn legado_download(engine: LegadoEngine, source: CString, url: CString, d
 
 extern fn legado_cookie_header(engine: LegadoEngine, source: CString, url: CString) -> CString?
 extern fn legado_set_cookie(engine: LegadoEngine, source: CString, url: CString, cookie: CString) -> CString?
+extern fn legado_take_browser_requests() -> CString?
+extern fn legado_webview_result(engine: LegadoEngine, source: CString, resultJson: CString) -> CString?
+extern fn legado_cookies(engine: LegadoEngine, source: CString) -> CString?
+extern fn legado_clear_cookies(engine: LegadoEngine, source: CString) -> CString?
 
 extern fn legado_eval(engine: LegadoEngine, source: CString, script: CString, input: CString, baseUrl: CString) -> CString?
 extern fn legado_eval_rule(engine: LegadoEngine, source: CString, rule: CString, body: CString, baseUrl: CString) -> CString?

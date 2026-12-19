@@ -29,7 +29,9 @@ pub enum Code {
     Login,
     /// The call was given incomplete input (no `searchUrl`, no `bookUrl`, …).
     Config,
-    /// The source wants a capability the engine does not implement (webView).
+    /// The source wants the host's browser (webView/login/challenge).
+    Browser,
+    /// The source wants a capability the engine does not implement.
     Unsupported,
     /// The script or the engine itself failed.
     Internal,
@@ -45,6 +47,7 @@ impl Code {
             Code::Rule => "rule",
             Code::Login => "login",
             Code::Config => "config",
+            Code::Browser => "browser_required",
             Code::Unsupported => "unsupported",
             Code::Internal => "internal",
         }
@@ -63,6 +66,12 @@ pub fn classify(error: &anyhow::Error) -> Code {
         Some(AppError::BadRequest(_)) => return Code::Config,
         None => {}
     }
+    if error
+        .downcast_ref::<crate::service::source_browser::BrowserRequired>()
+        .is_some()
+    {
+        return Code::Browser;
+    }
     if let Some(reqwest) = error.downcast_ref::<reqwest::Error>() {
         return if reqwest.is_timeout() {
             Code::Timeout
@@ -80,7 +89,10 @@ pub fn classify(error: &anyhow::Error) -> Code {
         Code::HttpStatus
     } else if message.contains("found no ") || message.contains("rule ") {
         Code::Rule
-    } else if message.contains("login") {
+    } else if message.contains("browser_required") {
+        Code::Browser
+    } else if message.contains("login") || message.contains("登录") || message.contains("登陆")
+    {
         Code::Login
     } else if message.contains(" not implemented")
         || message.contains("unsupported")
@@ -135,5 +147,11 @@ mod tests {
     fn a_webview_request_is_reported_as_unsupported() {
         let error = anyhow::anyhow!("this URL needs the platform's browser (webView): x");
         assert_eq!(classify(&error), Code::Unsupported);
+    }
+
+    #[test]
+    fn a_browser_request_has_its_own_code() {
+        let error = crate::service::source_browser::browser_required("challenge");
+        assert_eq!(classify(&error), Code::Browser);
     }
 }

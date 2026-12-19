@@ -312,7 +312,7 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" \
 | 422 | `rule` | 规则没命中 |
 | 429 | `busy` / `rate_limited` | 并发或速率限制，带 `Retry-After` |
 | 499 | `cancelled` | 调用被取消 |
-| 501 | `unsupported` | 引擎不支持（如音频源、webView） |
+| 501 | `unsupported` / `browser_required` | 引擎不支持（如音频源）；或该源需要宿主浏览器（HTTP 服务没有 WebView 桥） |
 | 502 | `network` / `http_status` | 上游网络 / 状态码失败 |
 | 504 | `timeout` | 超过 `callTimeoutSeconds` |
 | 500 | `internal` | 引擎或存储内部错误 |
@@ -388,6 +388,6 @@ unit 只监听 loopback、限制可写路径为 storage、无额外 capability�
 - 下载任务和在途调用只在内存；重启会丢失任务记录。
 - 下载文件接口暂不支持 `Range`。
 - 上游重定向不做逐跳 SSRF 复检（见上）。
-- 音频源（`bookSourceType: 1`）仍不支持；webView / 浏览器登录未实现。
+- 音频源（`bookSourceType: 1`）仍不支持；HTTP 服务没有宿主 WebView 桥，`webView` / 登录 / 挑战页会返回 `browser_required`（501）。
 - 引擎自身的已知边界（代理、TLS 校验、规则子集等）见
   [`../README.md`](../README.md) 的「已知边界」。

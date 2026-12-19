@@ -700,6 +700,65 @@ pub extern "C" fn legado_download(
     })
 }
 
+/// Browser work requested on this thread (also carries the request descriptor
+/// when a call failed with `browser_required`). Owned JSON array; free it.
+#[no_mangle]
+pub extern "C" fn legado_take_browser_requests() -> *mut c_char {
+    let requests: Vec<crate::service::source_browser::BrowserRequest> =
+        crate::service::book_service::take_show_browser_requests()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+    match serde_json::to_string(&requests) {
+        Ok(json) => owned(json),
+        Err(_) => owned("[]".to_string()),
+    }
+}
+
+/// Feeds a page captured by the host WebView back to the engine. Writes its
+/// cookies into the source's cookie jar, remembers the rendered body for the
+/// next retry of `requestUrl`, and marks `await_browser`/`startBrowserAwait`
+/// completed so the source script can continue on retry.
+#[no_mangle]
+pub extern "C" fn legado_webview_result(
+    engine: *mut LegadoEngine,
+    source_json: *const c_char,
+    result_json: *const c_char,
+) -> *mut c_char {
+    run_text(engine, |engine| {
+        let source = source(text(source_json, "source_json")?)?;
+        let result: crate::service::source_browser::WebViewResult =
+            serde_json::from_str(text(result_json, "result_json")?)
+                .map_err(|error| anyhow::anyhow!("webView result JSON: {error}"))?;
+        engine.inner.provide_webview(&source, result)?;
+        Ok(String::new())
+    })
+}
+
+/// The source cookie jar as a JSON array of `CookieRecord`.
+#[no_mangle]
+pub extern "C" fn legado_cookies(
+    engine: *mut LegadoEngine,
+    source_json: *const c_char,
+) -> *mut c_char {
+    run_json(engine, |engine| {
+        let source = source(text(source_json, "source_json")?)?;
+        engine.inner.cookies(&source)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn legado_clear_cookies(
+    engine: *mut LegadoEngine,
+    source_json: *const c_char,
+) -> *mut c_char {
+    run_text(engine, |engine| {
+        let source = source(text(source_json, "source_json")?)?;
+        engine.inner.clear_cookies(&source)?;
+        Ok(String::new())
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn legado_eval(
     engine: *mut LegadoEngine,

@@ -24,6 +24,18 @@ legado_eval(engine, source_json,
 `header` 里的 `Sec-Fetch-Site: none` 是过 Cloudflare 的关键（CF 对没有
 `Sec-Fetch-*` 的请求直接回 `Just a moment...`），别删。
 
+也可以不填变量，直接在宿主的「网页登录 / 验证」里打开 `loginUrl`：
+
+1. 宿主在 WebView 里完成登录 / Cloudflare / 验证码；
+2. `legado_webview_result` 把页面 cookie 注入书源 cookie jar；
+3. 遇到 `cf-mitigated: challenge` 或 `webView: true` 时，引擎返回
+   `browser_required` 和 `legado_take_browser_requests()` 的请求描述；
+4. 宿主把 WebView 抓到的最终 HTML / URL / cookies 交给
+   `legado_webview_result`，重试原调用即可。
+
+这是通用流程，不依赖 wenku8 特判；`loginCheckJs` 现在也会在 401/403
+响应上执行，401/403 的登录表单或常见 Cloudflare 挑战都会自动走这条路。
+
 ## wenku8 下载
 
 同一本书源既能在阅读也能下载：`bookSourceType` 仍是 0，`ruleBookInfo.downloadUrls`

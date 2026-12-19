@@ -7,11 +7,12 @@ use std::net::TcpListener;
 use std::thread;
 
 use legado_engine::abi::{
-    legado_cancel_scope_cancel, legado_cancel_scope_free, legado_cancel_scope_new, legado_close,
-    legado_content, legado_content_ex, legado_cover, legado_eval, legado_free, legado_free_bytes,
-    legado_image, legado_last_error, legado_last_error_code, legado_open, legado_search,
-    legado_sources, legado_take_events, legado_toc_ex, legado_tts_request, legado_validate_source,
-    legado_version, LegadoCancel, LegadoEngine,
+    legado_cancel_scope_cancel, legado_cancel_scope_free, legado_cancel_scope_new,
+    legado_clear_cookies, legado_close, legado_content, legado_content_ex, legado_cookie_header,
+    legado_cookies, legado_cover, legado_eval, legado_free, legado_free_bytes, legado_image,
+    legado_last_error, legado_last_error_code, legado_open, legado_search, legado_sources,
+    legado_take_browser_requests, legado_take_events, legado_toc_ex, legado_tts_request,
+    legado_validate_source, legado_version, legado_webview_result, LegadoCancel, LegadoEngine,
 };
 
 fn c(value: &str) -> CString {
@@ -530,4 +531,82 @@ fn the_discover_filter_panel_is_handed_to_the_host() {
         .as_str()
         .unwrap_or_default()
         .contains("{{key}}"));
+}
+
+#[test]
+fn browser_requests_and_webview_results_round_trip_through_c_abi() {
+    let engine = open();
+    let source = c(&serde_json::json!({
+        "bookSourceName": "login-flow",
+        "bookSourceUrl": "https://example.test",
+    })
+    .to_string());
+    let script = c("java.startBrowserAwait('https://login.test/form', '登录', false)");
+    let empty = c("");
+    let first = legado_eval(
+        engine,
+        source.as_ptr(),
+        script.as_ptr(),
+        empty.as_ptr(),
+        empty.as_ptr(),
+    );
+    assert!(first.is_null());
+    assert_eq!(last_code(), "browser_required", "error: {}", last_error());
+    let requests: serde_json::Value =
+        serde_json::from_str(&take(legado_take_browser_requests())).expect("request JSON");
+    assert_eq!(requests[0]["url"], "https://login.test/form");
+    assert_eq!(requests[0]["reason"], "browser");
+
+    let result = c(&serde_json::json!({
+        "requestUrl": "https://login.test/form",
+        "finalUrl": "https://login.test/form",
+        "body": "",
+        "status": 200,
+        "cookies": [{
+            "name": "sid",
+            "value": "1",
+            "domain": "login.test",
+            "path": "/",
+            "secure": true,
+            "httpOnly": true
+        }]
+    })
+    .to_string());
+    let wrote = legado_webview_result(engine, source.as_ptr(), result.as_ptr());
+    assert!(!wrote.is_null(), "error: {}", last_error());
+    assert_eq!(take(wrote), "");
+
+    let second = legado_eval(
+        engine,
+        source.as_ptr(),
+        script.as_ptr(),
+        empty.as_ptr(),
+        empty.as_ptr(),
+    );
+    assert!(!second.is_null(), "error: {}", last_error());
+    let output = take(second);
+    assert!(output.contains("login.test/form"), "{output}");
+    assert!(take(legado_take_browser_requests()).contains("[]"));
+
+    let cookie_url = c("https://login.test/");
+    let header = take(legado_cookie_header(
+        engine,
+        source.as_ptr(),
+        cookie_url.as_ptr(),
+    ));
+    assert!(header.contains("sid=1"), "{header}");
+    let stored: serde_json::Value =
+        serde_json::from_str(&take(legado_cookies(engine, source.as_ptr()))).expect("cookies JSON");
+    assert_eq!(stored[0]["name"], "sid");
+
+    let cleared = legado_clear_cookies(engine, source.as_ptr());
+    assert!(!cleared.is_null(), "error: {}", last_error());
+    assert_eq!(take(cleared), "");
+    let after = take(legado_cookie_header(
+        engine,
+        source.as_ptr(),
+        cookie_url.as_ptr(),
+    ));
+    assert!(after.is_empty(), "{after}");
+    legado_close(engine);
 }

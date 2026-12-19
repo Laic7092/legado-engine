@@ -48,6 +48,9 @@ pub struct Book {
     pub update_time: Option<String>,
     pub can_re_name: Option<String>,
     pub download_urls: Option<String>,
+    /// `bookSourceType` of the source this book came from: 0 text, 2 comic,
+    /// 3 file (download-only). Hosts use 3 to skip the table of contents.
+    pub source_type: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_candidates: Option<Vec<SearchBook>>,
 }

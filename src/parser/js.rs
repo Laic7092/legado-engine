@@ -1382,10 +1382,16 @@ const JS_PRELUDE: &str = r#"(function (g) {
         // `refetchAfterSuccess === false` 表示调用方只要「用户操作完」这个信号，
         // 不需要重新抓页面正文。默认（true）才回读一次。
         if (refetchAfterSuccess === false) {
-          return Resp(JSON.stringify({ body: '', url: pageUrl, code: 200, headers: {} }));
+          return Resp(JSON.stringify({ body: r.body || '', url: pageUrl, code: 200, headers: {} }));
+        }
+        if (r.body) {
+          return Resp(JSON.stringify({ body: r.body, url: pageUrl, code: 200, headers: {} }));
         }
         return J.connect(pageUrl);
-      } catch (_e) {
+      } catch (e) {
+        // The host needs to open the page and retry this call; do not turn that
+        // signal into a fake success.
+        if (String(e && e.message || e).indexOf('browser_required') >= 0) throw e;
         // 没有等待通道（未在登录上下文中）时退回「打开即返回」，
         // 至少页面能给用户看到。
         try {
@@ -1396,8 +1402,10 @@ const JS_PRELUDE: &str = r#"(function (g) {
     }
     var r = JSON.parse(g.__await_browser(target, S(title), hasHtml ? String(html) : ''));
     if (!r.ok) throw new Error(r.error);
-    if (refetchAfterSuccess !== false) return J.connect(r.page.url || target);
-    return Resp(JSON.stringify({ body: r.page.body, url: r.page.url || target, code: 200, headers: {} }));
+    if (refetchAfterSuccess === false || (r.page && r.page.body)) {
+      return Resp(JSON.stringify({ body: r.page.body || '', url: r.page.url || target, code: 200, headers: {} }));
+    }
+    return J.connect(r.page.url || target);
   };
   // legado 浏览器族兼容别名: startBrowserDp(url, title[, w, h]) 与
   // showReadingBrowser(url, title)（段评页）签名与 startBrowser 兼容。
@@ -3007,7 +3015,36 @@ fn eval_js_inner_with_source(
         globals.set("__explore_intent", Func::new(|kind: String, payload: String| {
             EXPLORE_INTENTS.with(|cell| cell.borrow_mut().push(format!("{kind}\u{1}{payload}")));
         }))?;
-        globals.set("__login_request", Func::new(|| { LOGIN_EFFECTS.with(|cell| cell.borrow_mut().login = true); }))?;
+        globals.set("__login_request", Func::new(|| {
+            LOGIN_EFFECTS.with(|cell| cell.borrow_mut().login = true);
+            let source = active_source();
+            let raw = source.login_url.trim();
+            let browser_url = if raw.starts_with("http://") || raw.starts_with("https://") {
+                Some(raw.to_string())
+            } else if raw.starts_with("//") {
+                Some(format!("https:{raw}"))
+            } else if raw.starts_with('/') {
+                url::Url::parse(&source.url)
+                    .ok()
+                    .and_then(|base| base.join(raw).ok())
+                    .map(|url| url.to_string())
+            } else {
+                None
+            };
+            if let Some(url) = browser_url.filter(|url| !url.trim().is_empty()) {
+                crate::service::book_service::set_show_browser_request(
+                    crate::service::book_service::ShowBrowserRequest {
+                        url,
+                        title: Some("登录".to_string()),
+                        await_result: true,
+                        external_window: true,
+                        book_source_url: Some(source.url).filter(|value| !value.trim().is_empty()),
+                        reason: Some("login".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        }))?;
         globals.set("__last_response", Func::new(|| -> String {
             LAST_RESPONSE.with(|cell| cell.borrow().clone())
                 .unwrap_or_else(|| json!({"body": "", "code": 0, "url": "", "headers": {}}).to_string())
@@ -3100,9 +3137,13 @@ fn eval_js_inner_with_source(
         globals.set(
             "__show_browser",
             Func::new(|url: String, html: String, preload_js: String, options: String, title: String| {
+                let source_url = active_source().url;
+                if crate::service::source_browser::is_completed(&source_url, &url) {
+                    return;
+                }
                 let html = (!html.is_empty()).then_some(html);
                 let preload_js = (!preload_js.is_empty()).then_some(preload_js);
-                let book_source_url = Some(active_source().url).filter(|u| !u.trim().is_empty());
+                let book_source_url = Some(source_url).filter(|u| !u.trim().is_empty());
                 crate::service::book_service::set_show_browser_request(
                     crate::service::book_service::ShowBrowserRequest {
                         url,
@@ -3115,17 +3156,22 @@ fn eval_js_inner_with_source(
                         external_window: false,
                         book_source_url,
                         await_panel_id: None,
+                        reason: Some("browser".to_string()),
+                        ..Default::default()
                     },
                 );
             }),
         )?;
         globals.set("__await_browser", Func::new(|url: String, title: String, html: String| {
+            let book_source_url = Some(active_source().url).filter(|u| !u.trim().is_empty());
             let request = crate::service::book_service::ShowBrowserRequest {
                 url, title: (!title.is_empty()).then_some(title),
                 html: (!html.is_empty()).then_some(html), preload_js: None,
                 options: None, await_result: true, panel_id: None, external_window: false,
-                book_source_url: Some(active_source().url).filter(|u| !u.trim().is_empty()),
+                book_source_url,
                 await_panel_id: None,
+                reason: Some("browser".to_string()),
+                ..Default::default()
             };
             match crate::service::source_browser::await_browser(request) {
                 Ok(page) => json!({"ok":true,"page":page}),
@@ -3140,9 +3186,11 @@ fn eval_js_inner_with_source(
                 await_result: true, panel_id: None, external_window: true,
                 book_source_url,
                 await_panel_id: None,
+                reason: Some("browser".to_string()),
+                ..Default::default()
             };
             match crate::service::source_browser::await_external_window(request) {
-                Ok(page) => json!({"ok":true,"url":page.url}).to_string(),
+                Ok(page) => json!({"ok":true,"url":page.url,"body":page.body}).to_string(),
                 Err(error) => json!({"ok":false,"error":error}).to_string(),
             }
         }))?;
@@ -3154,6 +3202,8 @@ fn eval_js_inner_with_source(
                 await_result: false, panel_id: None, external_window: true,
                 book_source_url,
                 await_panel_id: None,
+                reason: Some("browser".to_string()),
+                ..Default::default()
             };
             match crate::service::source_browser::request_external_window(request.clone()) {
                 Ok(()) => json!({"ok":true}).to_string(),
